@@ -69,6 +69,13 @@ import time
 
 import numpy as np
 
+DEFAULT_DTYPE = np.complex64  # 32-bit real and imaginary parts; pass np.complex128 for reference runs
+
+
+def _real_dtype(cdtype):
+    return np.float32 if np.dtype(cdtype) == np.complex64 else np.float64
+
+
 _GEOM = {
     1: dict(basis=np.array([[1.0]]), half=[(1,)]),
     2: dict(basis=np.array([[1.0, 0.0], [0.5, math.sqrt(3) / 2]]),
@@ -105,7 +112,8 @@ class Geometry:
 
 
 class Lattice:
-    def __init__(self, shape, dtype=np.complex128):
+    def __init__(self, shape, dtype=None):
+        dtype = dtype or DEFAULT_DTYPE
         self.shape = tuple(shape)
         self.dims = len(self.shape)
         self.geo = Geometry(self.dims)
@@ -187,14 +195,18 @@ def is_uniform(lat):
 
 def momentum_step(lat):
     """DxD one-step matrix U(p) = Shift(p) @ Coin for every wavevector of the
-    torus (uniform lattice only). Shape: shape + (D, D)."""
-    C = lat.coin()[(0,) * lat.dims]
+    torus (uniform lattice only). Shape: shape + (D, D). Always built in
+    complex128 (it is a precomputed kernel), whatever the state precision."""
+    g = lat.geo
+    o = (0,) * lat.dims
+    lam = lat.lapse[o] * (lat.m[o] * g.lam_R + lat.k[o] * g.lam_K + lat.V[o])
+    C = np.einsum("ij,j,kj->ik", g.Q, np.exp(-1j * lam), g.Q)
     ps = np.meshgrid(*[np.fft.fftfreq(L) for L in lat.shape], indexing="ij")
     S = np.stack([np.exp(-2j * np.pi * sum(p * c for p, c in zip(ps, v))) for v in lat.geo.dirs], axis=-1)
     return S[..., :, None] * C
 
 
-def jump(lat, psi, k):
+def jump(lat, psi, k, out_dtype=None):
     """Advance a single-particle state by k steps (integer time step k).
     Uniform lattice: exact, one FFT pair plus log2(k) batched DxD products,
     for any k. Non-uniform lattice: k exact single steps (fallback)."""
@@ -207,7 +219,7 @@ def jump(lat, psi, k):
     Uk = np.linalg.matrix_power(momentum_step(lat), k)
     f = np.fft.fftn(psi, axes=lat.axes)
     f = np.einsum("...ij,...j->...i", Uk, f)
-    return np.fft.ifftn(f, axes=lat.axes).astype(lat.dtype)
+    return np.fft.ifftn(f, axes=lat.axes).astype(out_dtype or lat.dtype)
 
 
 def kstep_stencil(lat, k):
@@ -219,14 +231,14 @@ def kstep_stencil(lat, k):
     c = tuple(L // 2 for L in lat.shape)
     cols = []
     for j in range(lat.D):
-        e = np.zeros(lat.shape + (lat.D,), lat.dtype)
+        e = np.zeros(lat.shape + (lat.D,), np.complex128)
         e[c + (j,)] = 1.0
-        cols.append(jump(lat, e, k))
+        cols.append(jump(lat, e, k, out_dtype=np.complex128))
     G = np.stack(cols, axis=-1)
     dist = lat.ball(c, k + 1)
     sup = np.abs(G).sum(axis=(-2, -1)) > 1e-12
     assert not (sup & ((dist < 0) | (dist > k))).any(), "support outside the light cone"
-    kern = {tuple(int(i - ci) for i, ci in zip(idx, c)): G[idx]
+    kern = {tuple(int(i - ci) for i, ci in zip(idx, c)): G[idx].astype(lat.dtype)
             for idx in zip(*np.nonzero((dist >= 0) & (dist <= k)))}
     return kern, int(dist[sup].max()), int(sup.sum()), int(((dist >= 0) & (dist <= k)).sum())
 
@@ -345,30 +357,36 @@ class SparseWalk:
     O(occupied tiles), independent of the grid size).
 
     GPU-friendly layout (the NanoVDB / SPGrid pattern):
-      pool[slot, (B,)*d, D]  contiguous buffer of occupied tiles; slot 0 is a
-                             permanent all-zeros sentinel
-      tidx[tile coords]      small dense tile table: slot, 0 = empty
-                             (B**d times smaller than the grid)
-      free                   stack of reusable slots
-    One step: for each active tile (occupied tiles dilated by one tile), gather
-    the tile plus a 1-site halo through tidx (empty -> sentinel zeros), apply
-    the coin, shift, write back. Tiles that end up empty return their slot.
-    On a GPU: one work-group per active tile, halo in local memory.
+      pool[slot, (B,)*d, D]    amplitudes of occupied tiles; slot 0 is a
+                               permanent all-zeros sentinel
+      fpool[slot, (B,)*d, 4]   CACHED fields (m, k, V, lapse) per site, with
+                               the reflect mask folded in; evaluated once when
+                               a tile is allocated (absent if all fields are
+                               constant)
+      rbar[slot, (B,)*d]       filtered density (viscosity only)
+      tidx[tile coords]        small dense tile table: slot, 0 = empty
+      free                     stack of reusable slots
+    One step: per active tile (occupied tiles dilated by one), assemble the
+    tile plus a 1-site halo from 3^d contiguous neighbor SLABS through tidx
+    (empty -> sentinel zeros; halo fields in empty tiles never matter since
+    their amplitude is zero), apply the coin as two dense matmuls
+    ((psi Q) * phases) Q^T, shift, add the pressure/viscosity phase, write
+    back. On a GPU: one work-group per active tile, halo slabs into local
+    memory, phases computed per site from the cached fields.
 
-    No dense per-site arrays at all: the coin is computed ON THE FLY from the
-    fields m, k, V, lapse, each a constant or a vectorized function of the
-    integer coordinate arrays, and applied as psi' = Q (exp(-i lam) * (Q^T psi)).
-    With threshold = 0 the evolution is exact (light cone: nothing reaches a
-    non-active tile in one step)."""
+    Precision: complex64 by default (DEFAULT_DTYPE); every intermediate is
+    kept in the matching real precision. Exact light-cone culling at
+    threshold 0."""
 
     def __init__(self, shape, B=8, m=0.0, k=0.0, V=0.0, lapse=1.0, threshold=0.0,
-                 dtype=np.complex128, pressure=None, viscosity=None, reflect=None):
+                 dtype=None, pressure=None, viscosity=None, reflect=None):
         """pressure  = dict(g, gamma=2, scale): W += g * (scale*rho)**(gamma-1)
                        (conservative equation of state, see compress.py)
         viscosity = dict(kappa, alpha=0.05, scale): W += kappa*scale*(rbar_new - rbar_old),
                        rbar = time-filtered density (see viscous_walk.py)
         reflect   = callable(*coords) -> bool mask of classically forbidden
                        sites: full-reflection coin there (see no_tunnel.py)
+        Fields m, k, V, lapse: constants or vectorized callables(*coords).
         rho is the per-site probability |psi|^2; `scale` converts it to the
         density units the knob is calibrated in (e.g. number of sites)."""
         self.shape = tuple(shape)
@@ -377,44 +395,104 @@ class SparseWalk:
             assert L % B == 0, f"grid dimension {L} is not a multiple of tile size {B}"
         self.geo = Geometry(self.dims)
         self.D = self.geo.D
-        self.B, self.threshold, self.dtype = B, threshold, dtype
+        self.dtype = np.dtype(dtype or DEFAULT_DTYPE)
+        self.rdtype = _real_dtype(self.dtype)
+        self.B, self.threshold = B, threshold
         self.nt = tuple(L // B for L in self.shape)
         self.fields = dict(m=m, k=k, V=V, lapse=lapse)
         self.pressure, self.viscosity, self.reflect = pressure, viscosity, reflect
         self.uniform = all(not callable(f) for f in self.fields.values()) and reflect is None
         self.tidx = np.zeros(self.nt, dtype=np.int64)
-        self.pool = np.zeros((1,) + (B,) * self.dims + (self.D,), dtype)
-        # second channel (same slots): time-filtered density for viscosity
-        self.rbar = np.zeros((1,) + (B,) * self.dims) if viscosity else None
+        tile = (B,) * self.dims
+        self.pool = np.zeros((1,) + tile + (self.D,), self.dtype)
+        self.fpool = None if self.uniform else np.zeros((1,) + tile + (4,), self.rdtype)
+        self.rbar = np.zeros((1,) + tile, self.rdtype) if viscosity else None
         self.free = []
         self.discarded = 0.0
         self.active_history = []
         self._offs = [tuple(x - 1 for x in o) for o in np.ndindex(*([3] * self.dims))]
+        self._center = self._offs.index((0,) * self.dims)
+        g = self.geo
+        self.Q = g.Q.astype(self.rdtype)
+        self.QT = np.ascontiguousarray(self.Q.T)
+        self.lamR = g.lam_R.astype(self.rdtype)
+        self.lamK = g.lam_K.astype(self.rdtype)
         if self.uniform:
-            self._ph = self._phases(*[self.fields[f] for f in ("m", "k", "V", "lapse")])
+            f = self.fields
+            lam = (f["lapse"] * (f["m"] * g.lam_R + f["k"] * g.lam_K + f["V"])).astype(self.rdtype)
+            self._ph = self._cis(lam)
 
-    # -- storage
+    # -- helpers
+    def _cis(self, lam):
+        """exp(-i lam) in the working complex precision (no float64 detour)."""
+        out = np.empty(lam.shape, self.dtype)
+        out.real = np.cos(lam)
+        out.imag = -np.sin(lam)
+        return out
+
     def _alloc(self, count):
         need = count - len(self.free)
         if need > 0:
             start = self.pool.shape[0]
             grow = max(need, start)  # amortized doubling
-            self.pool = np.concatenate(
-                [self.pool, np.zeros((grow,) + self.pool.shape[1:], self.dtype)])
+            self.pool = np.concatenate([self.pool, np.zeros((grow,) + self.pool.shape[1:], self.dtype)])
+            if self.fpool is not None:
+                self.fpool = np.concatenate([self.fpool, np.zeros((grow,) + self.fpool.shape[1:], self.rdtype)])
             if self.rbar is not None:
-                self.rbar = np.concatenate([self.rbar, np.zeros((grow,) + self.rbar.shape[1:])])
+                self.rbar = np.concatenate([self.rbar, np.zeros((grow,) + self.rbar.shape[1:], self.rdtype)])
             self.free.extend(range(start + grow - 1, start - 1, -1))
         return np.array([self.free.pop() for _ in range(count)], dtype=np.int64)
 
+    def _init_fields(self, slots, tiles):
+        """Evaluate the (static) fields once for newly allocated tiles."""
+        if self.fpool is None or len(slots) == 0:
+            return
+        B, d, n = self.B, self.dims, len(slots)
+        X = []
+        for a in range(d):
+            xa = tiles[:, a, None] * B + np.arange(B)[None, :]
+            X.append(xa.reshape((n,) + tuple(B if i == a else 1 for i in range(d))))
+        X = np.broadcast_arrays(*X)
+        vals = [np.broadcast_to(self._field(f, X), X[0].shape).astype(np.float64)
+                for f in ("m", "k", "V", "lapse")]
+        if self.reflect is not None:
+            mask = np.broadcast_to(self.reflect(*X), X[0].shape)
+            vals[0] = np.where(mask, math.pi / 2, vals[0])  # coin = -i R: full reflection
+            vals[1] = np.where(mask, 0.0, vals[1])
+            vals[2] = np.where(mask, 0.0, vals[2])
+            vals[3] = np.where(mask, 1.0, vals[3])
+        self.fpool[slots] = np.stack(vals, -1).astype(self.rdtype)
+
+    def _field(self, name, X):
+        f = self.fields[name]
+        return f(*X) if callable(f) else f
+
+    def _neighbor_slots(self, tiles):
+        return [self.tidx[tuple((tiles[:, a] + o[a]) % self.nt[a] for a in range(self.dims))]
+                for o in self._offs]
+
+    def _gather(self, pool, nslots):
+        """Tile + 1-site halo from 3^d contiguous neighbor slabs."""
+        B, d = self.B, self.dims
+        n = len(nslots[0])
+        patch = np.empty((n,) + (B + 2,) * d + pool.shape[1 + d:], pool.dtype)
+        for o, sl in zip(self._offs, nslots):
+            src = tuple(slice(B - 1, B) if oa < 0 else (slice(0, B) if oa == 0 else slice(0, 1)) for oa in o)
+            dst = tuple(slice(0, 1) if oa < 0 else (slice(1, B + 1) if oa == 0 else slice(B + 1, B + 2)) for oa in o)
+            patch[(slice(None),) + dst] = pool[(sl,) + src]
+        return patch
+
+    # -- storage API
     def nbytes(self):
         used = self.pool.shape[0] - len(self.free)
-        return dict(pool_bytes=self.pool.nbytes, used_tiles=used - 1,
+        extra = sum(a.nbytes for a in (self.fpool, self.rbar) if a is not None)
+        return dict(pool_bytes=self.pool.nbytes, aux_bytes=extra, used_tiles=used - 1,
                     table_bytes=self.tidx.nbytes,
-                    dense_equivalent=int(np.prod(self.shape)) * self.D * np.dtype(self.dtype).itemsize)
+                    dense_equivalent=int(np.prod(self.shape)) * self.D * self.dtype.itemsize)
 
     def set_region(self, lo, values):
         """Write a box of values (shape box + (D,)) with lower corner lo."""
-        values = np.asarray(values, self.dtype)
+        values = np.asarray(values)
         box = values.shape[:-1]
         coords = np.meshgrid(*[(lo[a] + np.arange(box[a])) % self.shape[a] for a in range(self.dims)],
                              indexing="ij")
@@ -425,8 +503,11 @@ class SparseWalk:
         if len(new):
             slots = self._alloc(len(new))
             self.pool[slots] = 0
+            if self.rbar is not None:
+                self.rbar[slots] = 0
             self.tidx[tuple(new.T)] = slots
-        self.pool[(self.tidx[t],) + l] = values
+            self._init_fields(slots, new)
+        self.pool[(self.tidx[t],) + l] = values.astype(self.dtype)
         if self.rbar is not None:
             self.rbar[(self.tidx[t],) + l] = (np.abs(values) ** 2).sum(-1)
 
@@ -451,22 +532,11 @@ class SparseWalk:
 
     def norm(self):
         used = np.unique(self.tidx[self.tidx > 0])
-        return float(np.sqrt((np.abs(self.pool[used]) ** 2).sum()))
+        return float(np.sqrt((np.abs(self.pool[used].astype(np.complex128)) ** 2).sum()))
 
-    # -- physics
-    def _phases(self, m, k, V, lapse):
-        g = self.geo
-        lam = np.asarray(lapse)[..., None] * (np.asarray(m)[..., None] * g.lam_R
-                                              + np.asarray(k)[..., None] * g.lam_K
-                                              + np.asarray(V)[..., None])
-        return np.exp(-1j * lam)
-
-    def _field(self, name, X):
-        f = self.fields[name]
-        return f(*X) if callable(f) else f
-
+    # -- one step
     def step(self):
-        B, d, g = self.B, self.dims, self.geo
+        B, d, D, g = self.B, self.dims, self.D, self.geo
         occ = self.tidx > 0
         act = np.zeros_like(occ)
         for o in self._offs:
@@ -476,51 +546,37 @@ class SparseWalk:
         self.active_history.append(n / int(np.prod(self.nt)))
         if n == 0:
             return
-        ar = np.arange(B + 2)
-        T, Lc, X = [], [], []
-        for a in range(d):
-            ga = (tiles[:, a, None] * B - 1 + ar[None, :]) % self.shape[a]
-            shp = (n,) + tuple(B + 2 if i == a else 1 for i in range(d))
-            ga = ga.reshape(shp)
-            X.append(ga)
-            T.append(ga // B)
-            Lc.append(ga % B)
-        slot = self.tidx[tuple(T)]                     # empty -> 0 (sentinel zeros)
-        patch = self.pool[(slot,) + tuple(Lc)]         # (n, B+2, ..., D)
+        nslots = self._neighbor_slots(tiles)
+        cur = nslots[self._center].copy()
+        patch = self._gather(self.pool, nslots)            # (n, B+2, ..., D)
         if self.uniform:
-            ph = self._ph
+            ph = self._ph                                  # (D,)
         else:
-            full = np.broadcast_arrays(*X)
-            fm, fk, fV, fl = [np.broadcast_to(self._field(f, full), full[0].shape).astype(float)
-                              for f in ("m", "k", "V", "lapse")]
-            if self.reflect is not None:
-                mask = np.broadcast_to(self.reflect(*full), full[0].shape)
-                fm = np.where(mask, math.pi / 2, fm)   # coin = -i R: full reflection
-                fk = np.where(mask, 0.0, fk)
-                fV = np.where(mask, 0.0, fV)
-                fl = np.where(mask, 1.0, fl)
-            ph = self._phases(fm, fk, fV, fl)
-        Q = g.Q
-        patch = np.einsum("ij,...j->...i", Q, ph * np.einsum("ji,...j->...i", Q, patch))
-        out = np.empty((n,) + (B,) * d + (self.D,), self.dtype)
+            F = self._gather(self.fpool, nslots)           # (n, B+2, ..., 4)
+            lam = F[..., 3:4] * (F[..., 0:1] * self.lamR + F[..., 1:2] * self.lamK + F[..., 2:3])
+            ph = self._cis(lam).reshape(-1, D)
+        flat = patch.reshape(-1, D)
+        flat = ((flat @ self.Q) * ph) @ self.QT            # coin: Q diag(ph) Q^T, as two matmuls
+        patch = flat.reshape(patch.shape)
+        out = np.empty((n,) + (B,) * d + (D,), self.dtype)
         for kk, v in enumerate(g.dirs):
             src = (slice(None),) + tuple(slice(1 - va, 1 - va + B) for va in v) + (kk,)
             out[(Ellipsis, kk)] = patch[src]
-        cur = self.tidx[tuple(tiles.T)]
-        site_p = (np.abs(out) ** 2).sum(-1)            # (n, B, ..., B)
+        site_p = (out.real ** 2 + out.imag ** 2).sum(-1)    # (n, B, ..., B), real precision
         rb_new = None
         if self.pressure or self.viscosity:
-            W = np.zeros(site_p.shape)
+            W = np.zeros(site_p.shape, self.rdtype)
             if self.pressure:
                 pr = self.pressure
-                W += pr["g"] * (pr.get("scale", 1.0) * site_p) ** (pr.get("gamma", 2.0) - 1)
+                W += self.rdtype(pr["g"]) * (self.rdtype(pr.get("scale", 1.0)) * site_p) ** \
+                    self.rdtype(pr.get("gamma", 2.0) - 1)
             if self.viscosity:
                 vi = self.viscosity
-                a = vi.get("alpha", 0.05)
-                rb_old = self.rbar[cur]                  # empty tiles -> sentinel zeros
+                a = self.rdtype(vi.get("alpha", 0.05))
+                rb_old = self.rbar[cur]                      # empty tiles -> sentinel zeros
                 rb_new = (1 - a) * rb_old + a * site_p
-                W += vi["kappa"] * vi.get("scale", 1.0) * (rb_new - rb_old)
-            out *= np.exp(-1j * W)[..., None]
+                W += self.rdtype(vi["kappa"] * vi.get("scale", 1.0)) * (rb_new - rb_old)
+            out *= self._cis(W)[..., None]
         prob = site_p.reshape(n, -1)
         tmax = prob.max(axis=1)
         if self.threshold > 0:
@@ -531,7 +587,6 @@ class SparseWalk:
         keep = tmax > 0
         if rb_new is not None:  # a tile also lives while its filtered density does
             keep |= rb_new.reshape(n, -1).max(axis=1) > 1e-30
-        # free tiles that emptied
         gone = (~keep) & (cur > 0)
         if gone.any():
             gslots = cur[gone]
@@ -540,11 +595,12 @@ class SparseWalk:
                 self.rbar[gslots] = 0
             self.free.extend(int(s_) for s_ in gslots)
             self.tidx[tuple(tiles[gone].T)] = 0
-        # allocate tiles that just became occupied
         newt = keep & (cur == 0)
         if newt.any():
-            cur[newt] = self._alloc(int(newt.sum()))
-            self.tidx[tuple(tiles[newt].T)] = cur[newt]
+            ns = self._alloc(int(newt.sum()))
+            cur[newt] = ns
+            self.tidx[tuple(tiles[newt].T)] = ns
+            self._init_fields(ns, tiles[newt])
         self.pool[cur[keep]] = out[keep]
         if rb_new is not None:
             self.rbar[cur[keep]] = rb_new[keep]
@@ -555,7 +611,7 @@ def check_sparse(big=False):
     for dims, shape, steps in ((1, (256,), 80), (2, (64, 64), 30), (3, (32, 32, 32), 14)):
         fm = lambda *X: 0.3 + 0.1 * np.sin(X[0] / 4.0)
         fV = lambda *X: 0.05 * np.cos(sum(X) / 6.0)
-        lat = Lattice(shape)
+        lat = Lattice(shape, dtype=np.complex128)
         lat.m[:] = fm(*lat.x)
         lat.k[:] = 0.2
         lat.V[:] = fV(*lat.x)
@@ -563,22 +619,23 @@ def check_sparse(big=False):
         psi = np.zeros(shape + (lat.D,), complex)
         psi[c] = rng.normal(size=lat.D) + 1j * rng.normal(size=lat.D)
         psi /= np.linalg.norm(psi)
-        sw = SparseWalk(shape, B=8, m=fm, k=0.2, V=fV).from_dense(psi)
         a = psi.copy()
         for _ in range(steps):
             a = step1(lat, a)
-            sw.step()
-        nb = sw.nbytes()
-        print(f"  sparse {dims}D {shape}, {steps} steps, site-dependent m and V: "
-              f"max|sparse - dense| = {np.abs(sw.to_dense() - a).max():.1e}, "
-              f"tiles used {nb['used_tiles']}, norm {sw.norm():.12f}")
+        for dt_ in (np.complex128, np.complex64):
+            sw = SparseWalk(shape, B=8, m=fm, k=0.2, V=fV, dtype=dt_).from_dense(psi)
+            for _ in range(steps):
+                sw.step()
+            print(f"  sparse {dims}D {shape}, {steps} steps, site-dependent m and V, "
+                  f"{np.dtype(dt_).name:>10}: max|sparse - dense(c128)| = "
+                  f"{np.abs(sw.to_dense() - a).max():.1e}, norm drift {abs(sw.norm() - 1):.1e}")
     if not big:
         return
     for shape, B, steps, label in (((1 << 24,), 64, 300, "1D 16.8M sites"),
                                    ((16384, 16384), 16, 60, "2D 16384^2"),
                                    ((512, 512, 512), 8, 20, "3D 512^3")):
         dims = len(shape)
-        sw = SparseWalk(shape, B=B, m=0.35, k=0.2)
+        sw = SparseWalk(shape, B=B, m=0.35, k=0.2)  # default precision (complex64)
         c = tuple(L // 2 for L in shape)
         sw.set_region(c, np.full((1,) * dims + (sw.D,), 1 / math.sqrt(sw.D)))
         t0 = time.perf_counter()
@@ -588,32 +645,34 @@ def check_sparse(big=False):
         nb = sw.nbytes()
         print(f"  sparse {label} ({steps} steps from a point): {dt:.2f}s, "
               f"storage {nb['pool_bytes'] / 2**20:.1f} MiB pool + {nb['table_bytes'] / 2**20:.1f} MiB table "
-              f"vs {nb['dense_equivalent'] / 2**30:.1f} GiB dense; norm {sw.norm():.12f}")
+              f"vs {nb['dense_equivalent'] / 2**30:.1f} GiB dense ({sw.dtype.name}); "
+              f"norm drift {abs(sw.norm() - 1):.1e}")
 
 
-def check_sparse_physics(big=False):
+def check_sparse_physics(big=False, dtype=np.complex128):
     """SparseWalk with pressure, viscosity and surgery vs dense references
     that follow compress.py, viscous_walk.py and no_tunnel.py step for step."""
     # pressure: bump on a uniform k = 0 background (compress.py)
     L, m, g = 3000, 0.3, 0.01
-    lat = Lattice((L,))
+    lat = Lattice((L,), dtype=np.complex128)
     lat.m[:] = m
     x = lat.x[0].astype(float)
     amp = np.sqrt(1 + 0.05 * np.exp(-((x - L // 2) ** 2) / (2 * 40.0 ** 2)))
     psi = np.stack([amp, amp], -1).astype(complex) / math.sqrt(2)
     psi /= np.linalg.norm(psi)
-    sw = SparseWalk((L,), B=8, m=m, pressure=dict(g=g, gamma=2.0, scale=L)).from_dense(psi)
+    sw = SparseWalk((L,), B=8, m=m, pressure=dict(g=g, gamma=2.0, scale=L), dtype=dtype).from_dense(psi)
     a = psi.copy()
     for _ in range(400):
         a = step1(lat, a)
         a *= np.exp(-1j * g * L * (np.abs(a) ** 2).sum(-1))[:, None]
         sw.step()
-    print(f"  pressure  (vs compress.py loop, 400 steps):     max|sparse - dense| = "
-          f"{np.abs(sw.to_dense() - a).max():.1e}, norm {sw.norm():.12f}")
+    tag = np.dtype(dtype).name
+    print(f"  [{tag}] pressure  (vs compress.py loop, 400 steps): max|sparse - dense(c128)| = "
+          f"{np.abs(sw.to_dense() - a).max():.1e}, norm drift {abs(sw.norm() - 1):.1e}")
 
     # viscosity: breathing packet in a harmonic trap (viscous_walk.py)
     L, kappa, alpha, ktrap = 800, 0.1, 0.05, 1e-5
-    lat = Lattice((L,))
+    lat = Lattice((L,), dtype=np.complex128)
     lat.m[:] = m
     x = lat.x[0].astype(float)
     Vt = lambda X: 0.5 * ktrap * (X - L // 2) ** 2
@@ -623,7 +682,8 @@ def check_sparse_physics(big=False):
     env = np.exp(-(ks ** 2) * 100.0) * np.exp(-1j * ks * (L // 2))
     psi = np.fft.ifft(env[:, None] * up, axis=0)
     psi /= np.linalg.norm(psi)
-    sw = SparseWalk((L,), B=8, m=m, V=Vt, viscosity=dict(kappa=kappa, alpha=alpha, scale=L)).from_dense(psi)
+    sw = SparseWalk((L,), B=8, m=m, V=Vt, viscosity=dict(kappa=kappa, alpha=alpha, scale=L),
+                    dtype=dtype).from_dense(psi)
     a = psi.copy()
     rbar = (np.abs(a) ** 2).sum(-1)
     for _ in range(3000):
@@ -634,14 +694,14 @@ def check_sparse_physics(big=False):
         rbar = new
         sw.step()
     wid = lambda p: float(np.sqrt(((np.abs(p) ** 2).sum(-1) * (x - L // 2) ** 2).sum()))
-    print(f"  viscosity (vs viscous_walk.py loop, 3000 steps): max|sparse - dense| = "
+    print(f"  [{tag}] viscosity (vs viscous_walk.py loop, 3000 steps): max|sparse - dense(c128)| = "
           f"{np.abs(sw.to_dense() - a).max():.1e}, width {wid(sw.to_dense()):.2f} (dense {wid(a):.2f})")
 
     # surgery: step barrier forbidden at the packet energy (no_tunnel.py)
     import no_tunnel as nt  # noqa: F401  (same construction as Part 2 there)
     L, width, V0 = 600, 6, 0.4425
     c = L // 2
-    lat = Lattice((L,))
+    lat = Lattice((L,), dtype=np.complex128)
     bar = (lat.x[0] >= c) & (lat.x[0] < c + width)
     lat.m[:] = np.where(bar, math.pi / 2, m)
     lat.V[:] = 0.0
@@ -650,21 +710,21 @@ def check_sparse_physics(big=False):
     psi = np.fft.ifft(env[:, None] * up, axis=0)
     psi /= np.linalg.norm(psi)
     sw = SparseWalk((L,), B=8, m=m, V=lambda X: np.where((X >= c) & (X < c + width), V0, 0.0),
-                    reflect=lambda X: (X >= c) & (X < c + width)).from_dense(psi)
+                    reflect=lambda X: (X >= c) & (X < c + width), dtype=dtype).from_dense(psi)
     a = psi.copy()
     nsteps = 300  # long enough to hit the barrier, short enough not to wrap the ring
     for _ in range(nsteps):
         a = step1(lat, a)
         sw.step()
     d_ = sw.to_dense()
-    lat_q = Lattice((L,))  # quantum control: same barrier as a potential, no surgery
+    lat_q = Lattice((L,), dtype=np.complex128)  # quantum control: same barrier as a potential, no surgery
     lat_q.m[:] = m
     lat_q.V[:] = np.where(bar, V0, 0.0)
     q = psi.copy()
     for _ in range(nsteps):
         q = step1(lat_q, q)
     tr = lambda p_: float((np.abs(p_[c + width + 5:c + width + 200]) ** 2).sum())
-    print(f"  surgery   (vs no_tunnel.py construction, {nsteps} steps): max|sparse - dense| = "
+    print(f"  [{tag}] surgery   (vs no_tunnel.py construction, {nsteps} steps): max|sparse - dense(c128)| = "
           f"{np.abs(d_ - a).max():.1e}, transmitted {tr(d_):.1e} (quantum walk without surgery: {tr(q):.4f})")
 
     if not big:
@@ -675,7 +735,7 @@ def check_sparse_physics(big=False):
     wall = lambda X, Y: (X - ctr[0]) ** 2 + (Y - ctr[1]) ** 2 < R * R  # forbidden disk
     sw = SparseWalk((N, N), B=16, m=0.3, k=0.15, reflect=wall,
                     pressure=dict(g=0.002, gamma=2.0, scale=4096.0),
-                    viscosity=dict(kappa=0.05, alpha=0.05, scale=4096.0))
+                    viscosity=dict(kappa=0.05, alpha=0.05, scale=4096.0), dtype=dtype)
     box = 64
     X, Y = np.meshgrid(np.arange(box), np.arange(box), indexing="ij")
     env = np.exp(-((X - box / 2) ** 2 + (Y - box / 2) ** 2) / (2 * 10.0 ** 2))
@@ -697,9 +757,9 @@ def check_sparse_physics(big=False):
         msk = (XX - ctr[0]) ** 2 + (YY - ctr[1]) ** 2 < (R - 2) ** 2
         inside += float((np.abs(sw.pool[sw.tidx[tuple(t)]]) ** 2).sum(-1)[msk].sum())
     nb = sw.nbytes()
-    print(f"  combined 2D {N}^2 (pressure + viscosity + reflecting disk, {steps} steps): {dt:.1f}s, "
-          f"norm {sw.norm():.12f}, probability >1 site inside the disk {inside:.1e}, "
-          f"storage {(nb['pool_bytes'] + sw.rbar.nbytes) / 2**20:.1f} MiB vs "
+    print(f"  [{tag}] combined 2D {N}^2 (pressure + viscosity + reflecting disk, {steps} steps): {dt:.1f}s, "
+          f"norm drift {abs(sw.norm() - 1):.1e}, probability >1 site inside the disk {inside:.1e}, "
+          f"storage {(nb['pool_bytes'] + nb['aux_bytes']) / 2**20:.1f} MiB vs "
           f"{nb['dense_equivalent'] / 2**30:.1f} GiB dense")
 
 
@@ -928,7 +988,8 @@ def main():
     print("=== sparse tile storage (SparseWalk)")
     check_sparse(big=o.sparse_bench)
     print("=== SparseWalk physics knobs: pressure, viscosity, tunneling surgery")
-    check_sparse_physics(big=o.sparse_bench)
+    for dt_ in (np.complex128, np.complex64):
+        check_sparse_physics(big=o.sparse_bench, dtype=dt_)
 
 
 if __name__ == "__main__":
