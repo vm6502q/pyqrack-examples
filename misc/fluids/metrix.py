@@ -64,8 +64,9 @@
 # its standalone script (compress.py, viscous_walk.py, no_tunnel.py).
 # Active tiles come from an occupied-tile list maintained from each step's
 # output (dilated by the 3^d neighbor offsets and deduplicated), so per-step
-# cost scales with the fluid's extent, not the grid; the dense tile table is
-# used only for O(1) slot lookups.
+# cost scales with the fluid's extent, not the grid. Tile -> slot lookups go
+# through a vectorized open-addressing hash table (TileHash), so memory
+# scales with the fluid too: nothing in SparseWalk is sized by the grid.
 
 import argparse
 import math
@@ -356,6 +357,98 @@ class Culler:
 
 
 
+class TileHash:
+    """Open-addressing hash table (linear probing), tile key -> pool slot,
+    with every operation vectorized over a batch of keys. Memory O(occupied
+    tiles); the standard GPU hash-table design (cuCollections / slab-hash
+    style). Keys are linearized tile coordinates (int64). Missing keys look up
+    as slot 0 (the sentinel). Load factor kept <= 1/2; deletions leave
+    tombstones, cleared on the next rehash."""
+    EMPTY, DEAD = -1, -2
+    _MUL = np.uint64(0x9E3779B97F4A7C15)  # Fibonacci hashing
+
+    def __init__(self, cap=64):
+        self._alloc(cap)
+
+    def _alloc(self, cap):
+        cap = 1 << max(4, int(cap - 1).bit_length())
+        self.keys = np.full(cap, self.EMPTY, np.int64)
+        self.vals = np.zeros(cap, np.int64)
+        self.count = 0
+        self.dead = 0
+        self._shift = np.uint64(64 - (cap.bit_length() - 1))
+        self._mask = cap - 1
+
+    def _h(self, k):
+        with np.errstate(over="ignore"):
+            return ((k.astype(np.uint64) * self._MUL) >> self._shift).astype(np.int64)
+
+    def get(self, q):
+        q = np.asarray(q, np.int64).ravel()
+        out = np.zeros(len(q), np.int64)
+        idx = np.arange(len(q))
+        pos = self._h(q)
+        while len(idx):
+            k = self.keys[pos]
+            hit = k == q[idx]
+            out[idx[hit]] = self.vals[pos[hit]]
+            cont = ~hit & (k != self.EMPTY)
+            idx, pos = idx[cont], (pos[cont] + 1) & self._mask
+        return out
+
+    def put(self, ks, vs):
+        """Insert keys that are NOT already present (and unique)."""
+        ks = np.asarray(ks, np.int64).ravel()
+        vs = np.asarray(vs, np.int64).ravel()
+        if len(ks) == 0:
+            return
+        if 2 * (self.count + self.dead + len(ks)) > len(self.keys):
+            self._rehash(4 * (self.count + len(ks)))
+        idx = np.arange(len(ks))
+        pos = self._h(ks)
+        while len(idx):
+            k = self.keys[pos]
+            fi = np.nonzero((k == self.EMPTY) | (k == self.DEAD))[0]
+            done = np.zeros(len(idx), bool)
+            if len(fi):
+                _, first = np.unique(pos[fi], return_index=True)  # one winner per free cell
+                win = fi[first]
+                tgt = pos[win]
+                self.dead -= int((self.keys[tgt] == self.DEAD).sum())
+                self.keys[tgt] = ks[idx[win]]
+                self.vals[tgt] = vs[idx[win]]
+                self.count += len(win)
+                done[win] = True
+            idx, pos = idx[~done], (pos[~done] + 1) & self._mask
+
+    def delete(self, ks):
+        ks = np.asarray(ks, np.int64).ravel()
+        idx = np.arange(len(ks))
+        pos = self._h(ks)
+        while len(idx):
+            k = self.keys[pos]
+            hit = k == ks[idx]
+            self.keys[pos[hit]] = self.DEAD
+            nh = int(hit.sum())
+            self.count -= nh
+            self.dead += nh
+            cont = ~hit & (k != self.EMPTY)
+            idx, pos = idx[cont], (pos[cont] + 1) & self._mask
+
+    def items(self):
+        live = self.keys >= 0
+        return self.keys[live], self.vals[live]
+
+    def _rehash(self, cap):
+        k, v = self.items()
+        self._alloc(max(cap, 16))
+        self.put(k, v)
+
+    @property
+    def nbytes(self):
+        return self.keys.nbytes + self.vals.nbytes
+
+
 class SparseWalk:
     """Single-particle walk with SPARSE TILE STORAGE (memory and compute both
     O(occupied tiles), independent of the grid size).
@@ -368,10 +461,11 @@ class SparseWalk:
                                a tile is allocated (absent if all fields are
                                constant)
       rbar[slot, (B,)*d]       filtered density (viscosity only)
-      tidx[tile coords]        small dense tile table: slot, 0 = empty
+      table                    TileHash: linearized tile coords -> slot
+                               (missing = 0); memory O(occupied tiles)
       free                     stack of reusable slots
     One step: per active tile (occupied tiles dilated by one), assemble the
-    tile plus a 1-site halo from 3^d contiguous neighbor SLABS through tidx
+    tile plus a 1-site halo from 3^d contiguous neighbor SLABS through the table
     (empty -> sentinel zeros; halo fields in empty tiles never matter since
     their amplitude is zero), apply the coin as two dense matmuls
     ((psi Q) * phases) Q^T, shift, add the pressure/viscosity phase, write
@@ -406,7 +500,8 @@ class SparseWalk:
         self.fields = dict(m=m, k=k, V=V, lapse=lapse)
         self.pressure, self.viscosity, self.reflect = pressure, viscosity, reflect
         self.uniform = all(not callable(f) for f in self.fields.values()) and reflect is None
-        self.tidx = np.zeros(self.nt, dtype=np.int64)
+        assert float(np.prod([float(n) for n in self.nt])) < 2.0 ** 62, "tile key space exceeds int64"
+        self.table = TileHash()
         tile = (B,) * self.dims
         self.pool = np.zeros((1,) + tile + (self.D,), self.dtype)
         self.fpool = None if self.uniform else np.zeros((1,) + tile + (4,), self.rdtype)
@@ -477,9 +572,21 @@ class SparseWalk:
         f = self.fields[name]
         return f(*X) if callable(f) else f
 
+    def _key(self, tiles):
+        """Linearize tile coordinates, shape (..., d) -> (...)."""
+        return np.ravel_multi_index(tuple(np.moveaxis(np.asarray(tiles, np.int64), -1, 0)), self.nt)
+
+    def slot_of(self, tiles):
+        tiles = np.asarray(tiles, np.int64)
+        return self.table.get(self._key(tiles)).reshape(tiles.shape[:-1])
+
+    def tiles_and_slots(self):
+        k, v = self.table.items()
+        return np.stack(np.unravel_index(k, self.nt), axis=1).astype(np.int64), v
+
     def _rebuild_occ(self):
-        """Cold path (set_region / from_dense / pruning): one table scan."""
-        self.occ = np.argwhere(self.tidx > 0).astype(np.int64)
+        """Cold path (set_region / from_dense / pruning): read the table."""
+        self.occ = self.tiles_and_slots()[0]
 
     def _active_tiles(self):
         """Occupied tiles dilated by one tile, deduplicated, in row-major
@@ -492,8 +599,9 @@ class SparseWalk:
         return np.stack(np.unravel_index(lin, self.nt), axis=1).astype(np.int64)
 
     def _neighbor_slots(self, tiles):
-        return [self.tidx[tuple((tiles[:, a] + o[a]) % self.nt[a] for a in range(self.dims))]
-                for o in self._offs]
+        nb = (tiles[None, :, :] + self._off_arr[:, None, :]) % self._nt_arr   # (3^d, n, d)
+        sl = self.table.get(self._key(nb)).reshape(len(self._offs), len(tiles))
+        return list(sl)
 
     def _gather(self, pool, nslots):
         """Tile + 1-site halo from 3^d contiguous neighbor slabs."""
@@ -511,7 +619,7 @@ class SparseWalk:
         used = self.pool.shape[0] - len(self.free)
         extra = sum(a.nbytes for a in (self.fpool, self.rbar) if a is not None)
         return dict(pool_bytes=self.pool.nbytes, aux_bytes=extra, used_tiles=used - 1,
-                    table_bytes=self.tidx.nbytes,
+                    table_bytes=self.table.nbytes,
                     dense_equivalent=int(np.prod(self.shape)) * self.D * self.dtype.itemsize)
 
     def set_region(self, lo, values):
@@ -523,17 +631,18 @@ class SparseWalk:
         t = tuple(c // self.B for c in coords)
         l = tuple(c % self.B for c in coords)
         tiles = np.unique(np.stack([x.ravel() for x in t], 1), axis=0)
-        new = tiles[self.tidx[tuple(tiles.T)] == 0]
+        new = tiles[self.slot_of(tiles) == 0]
         if len(new):
             slots = self._alloc(len(new))
             self.pool[slots] = 0
             if self.rbar is not None:
                 self.rbar[slots] = 0
-            self.tidx[tuple(new.T)] = slots
+            self.table.put(self._key(new), slots)
             self._init_fields(slots, new)
-        self.pool[(self.tidx[t],) + l] = values.astype(self.dtype)
+        site_slot = self.slot_of(np.stack(t, -1))
+        self.pool[(site_slot,) + l] = values.astype(self.dtype)
         if self.rbar is not None:
-            self.rbar[(self.tidx[t],) + l] = (np.abs(values) ** 2).sum(-1)
+            self.rbar[(site_slot,) + l] = (np.abs(values) ** 2).sum(-1)
         self._rebuild_occ()
 
     def from_dense(self, psi):
@@ -543,21 +652,23 @@ class SparseWalk:
 
     def to_dense(self):
         out = np.zeros(self.shape + (self.D,), self.dtype)
-        for t in np.argwhere(self.tidx > 0):
+        tiles, slots = self.tiles_and_slots()
+        for t, s_ in zip(tiles, slots):
             sl = tuple(slice(i * self.B, (i + 1) * self.B) for i in t)
-            out[sl] = self.pool[self.tidx[tuple(t)]]
+            out[sl] = self.pool[s_]
         return out
 
     def _prune_all(self):
-        for t in np.argwhere(self.tidx > 0):
-            s_ = self.tidx[tuple(t)]
-            if not np.any(self.pool[s_]) and (self.rbar is None or not np.any(self.rbar[s_])):
-                self.tidx[tuple(t)] = 0
-                self.free.append(int(s_))
+        tiles, slots = self.tiles_and_slots()
+        dead = [i for i, s_ in enumerate(slots)
+                if not np.any(self.pool[s_]) and (self.rbar is None or not np.any(self.rbar[s_]))]
+        if dead:
+            self.table.delete(self._key(tiles[dead]))
+            self.free.extend(int(slots[i]) for i in dead)
         self._rebuild_occ()
 
     def norm(self):
-        used = np.unique(self.tidx[self.tidx > 0])
+        used = self.table.items()[1]
         return float(np.sqrt((np.abs(self.pool[used].astype(np.complex128)) ** 2).sum()))
 
     # -- one step
@@ -616,12 +727,12 @@ class SparseWalk:
             if self.rbar is not None:
                 self.rbar[gslots] = 0
             self.free.extend(int(s_) for s_ in gslots)
-            self.tidx[tuple(tiles[gone].T)] = 0
+            self.table.delete(self._key(tiles[gone]))
         newt = keep & (cur == 0)
         if newt.any():
             ns = self._alloc(int(newt.sum()))
             cur[newt] = ns
-            self.tidx[tuple(tiles[newt].T)] = ns
+            self.table.put(self._key(tiles[newt]), ns)
             self._init_fields(ns, tiles[newt])
         self.pool[cur[keep]] = out[keep]
         if rb_new is not None:
@@ -773,12 +884,12 @@ def check_sparse_physics(big=False, dtype=np.complex128):
     dt = time.perf_counter() - t0
     dd = np.zeros((1,))
     inside = 0.0
-    for t in np.argwhere(sw.tidx > 0):
+    for t, slot in zip(*sw.tiles_and_slots()):
         xs = t[0] * 16 + np.arange(16)
         ys = t[1] * 16 + np.arange(16)
         XX, YY = np.meshgrid(xs, ys, indexing="ij")
         msk = (XX - ctr[0]) ** 2 + (YY - ctr[1]) ** 2 < (R - 2) ** 2
-        inside += float((np.abs(sw.pool[sw.tidx[tuple(t)]]) ** 2).sum(-1)[msk].sum())
+        inside += float((np.abs(sw.pool[slot]) ** 2).sum(-1)[msk].sum())
     nb = sw.nbytes()
     print(f"  [{tag}] combined 2D {N}^2 (pressure + viscosity + reflecting disk, {steps} steps): {dt:.1f}s, "
           f"norm drift {abs(sw.norm() - 1):.1e}, probability >1 site inside the disk {inside:.1e}, "

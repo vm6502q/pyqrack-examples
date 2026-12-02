@@ -29,17 +29,18 @@ def uniform(mod, dtype, shape, B, steps):
     for _ in range(steps): sw.step()
     return time.perf_counter() - t0, sw
 
-old = importlib.import_module("metrix_v6")
-new = importlib.import_module("metrix")
-rows = []
-for label, fn in (("combined 2D 4096^2, 100 steps (fields+mask+pressure+viscosity)", lambda mod, dt: combined(mod, dt)),
-                  ("uniform 2D 16384^2, 60 steps", lambda mod, dt: uniform(mod, dt, (16384, 16384), 16, 60)),
-                  ("uniform 3D 512^3, 20 steps", lambda mod, dt: uniform(mod, dt, (512, 512, 512), 8, 20))):
-    t_old, s_old = fn(old, None)
-    t128, s128 = fn(new, np.complex128)
-    t64, s64 = fn(new, np.complex64)
-    d = np.abs(s128.to_dense().astype(np.complex128) - s_old.to_dense()).max() if label.startswith("combined") else float("nan")
-    mem = lambda s: (s.pool.nbytes + sum(a.nbytes for a in (getattr(s, "fpool", None), getattr(s, "rbar", None)) if a is not None)) / 2**20
-    print(f"{label}\n  previous (c128): {t_old:6.2f}s  {mem(s_old):7.1f} MiB | new c128: {t128:6.2f}s ({t_old / t128:4.1f}x)  "
-          f"{mem(s128):7.1f} MiB | new c64: {t64:6.2f}s ({t_old / t64:4.1f}x)  {mem(s64):7.1f} MiB"
-          + (f" | new c128 vs previous: max|diff| {d:.1e}" if d == d else ""))
+if __name__ == "__main__":  # helpers only when imported
+    old = importlib.import_module("metrix_v6")
+    new = importlib.import_module("metrix")
+    rows = []
+    for label, fn in (("combined 2D 4096^2, 100 steps (fields+mask+pressure+viscosity)", lambda mod, dt: combined(mod, dt)),
+                      ("uniform 2D 16384^2, 60 steps", lambda mod, dt: uniform(mod, dt, (16384, 16384), 16, 60)),
+                      ("uniform 3D 512^3, 20 steps", lambda mod, dt: uniform(mod, dt, (512, 512, 512), 8, 20))):
+        t_old, s_old = fn(old, None)
+        t128, s128 = fn(new, np.complex128)
+        t64, s64 = fn(new, np.complex64)
+        d = np.abs(s128.to_dense().astype(np.complex128) - s_old.to_dense()).max() if label.startswith("combined") else float("nan")
+        mem = lambda s: (s.pool.nbytes + sum(a.nbytes for a in (getattr(s, "fpool", None), getattr(s, "rbar", None)) if a is not None)) / 2**20
+        print(f"{label}\n  previous (c128): {t_old:6.2f}s  {mem(s_old):7.1f} MiB | new c128: {t128:6.2f}s ({t_old / t128:4.1f}x)  "
+              f"{mem(s128):7.1f} MiB | new c64: {t64:6.2f}s ({t_old / t64:4.1f}x)  {mem(s64):7.1f} MiB"
+              + (f" | new c128 vs previous: max|diff| {d:.1e}" if d == d else ""))
