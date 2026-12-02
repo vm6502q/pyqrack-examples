@@ -31,6 +31,16 @@
 #
 # Everything is numpy rolls and site-local 6x6 products, so each step maps
 # 1:1 onto an OpenCL kernel (one work-item per site per direction).
+#
+# Integer time step k (jump / kstep_stencil): advance k light-crossings at
+# once. On a uniform lattice the k-step propagator is diagonal in momentum,
+# so jump() is EXACT for any k at the cost of one FFT pair plus log2(k)
+# batched 6x6 products. kstep_stencil() gives the same propagator in real
+# space, supported on exactly the radius-k hexagon (3k^2+3k+1 sites): the
+# light-cone truncation is exact, and a domain-decomposed multi-device run
+# needs one width-k halo exchange per k steps. Non-uniform lattices (site-
+# dependent m, k, V, lapse) fall back to k exact single steps; splitting
+# off the inhomogeneous part would be an approximation and is not done.
 
 import argparse
 import math
@@ -98,6 +108,66 @@ def step2(lat, T, U=0.0):
         T4[idx, :, idx, :] *= np.exp(-1j * U)
         T = T4.reshape(T.shape)
     return T
+
+
+# ------------------------------------------------------ integer time step k
+
+def is_uniform(lat):
+    return all(np.ptp(f) == 0 for f in (lat.m, lat.k, lat.V, lat.lapse))
+
+
+def momentum_step(lat):
+    """6x6 one-step matrix U(p) = Shift(p) @ Coin for every wavevector of the
+    torus (uniform lattice only). Shape (Lq, Lr, 6, 6)."""
+    C = lat.coin()[0, 0]
+    pq = np.fft.fftfreq(lat.Lq)[:, None]
+    pr = np.fft.fftfreq(lat.Lr)[None, :]
+    S = np.stack([np.exp(-2j * np.pi * (pq * dq + pr * dr)) for dq, dr in DIRS], axis=-1)
+    return S[..., :, None] * C[None, None]
+
+
+def jump(lat, psi, k):
+    """Advance a single-particle state by k steps (integer time step k).
+    Uniform lattice: exact in one FFT pair plus log2(k) batched 6x6 products,
+    for any k. Non-uniform lattice: k exact single steps (fallback)."""
+    if k <= 0:
+        return psi
+    if not is_uniform(lat):
+        for _ in range(k):
+            psi = step1(lat, psi)
+        return psi
+    Uk = np.linalg.matrix_power(momentum_step(lat), k)
+    f = np.fft.fft2(psi, axes=(0, 1))
+    f = np.einsum("abij,abj->abi", Uk, f)
+    return np.fft.ifft2(f, axes=(0, 1)).astype(lat.dtype)
+
+
+def kstep_stencil(lat, k):
+    """Explicit light-cone-truncated k-step propagator for a uniform lattice:
+    kernel[(dq, dr)] = 6x6 amplitude block, over the hexagon of radius k.
+    This is the object a domain-decomposed (multi-device) kernel applies,
+    with a halo of width k exchanged once per k steps."""
+    assert is_uniform(lat)
+    q0, r0 = lat.Lq // 2, lat.Lr // 2
+    cols = []
+    for j in range(D):
+        e = np.zeros((lat.Lq, lat.Lr, D), lat.dtype)
+        e[q0, r0, j] = 1.0
+        cols.append(jump(lat, e, k))
+    G = np.stack(cols, axis=-1)  # (Lq, Lr, 6 out, 6 in)
+    hd = lat.hexdist(q0, r0)
+    sup = np.abs(G).sum(axis=(2, 3)) > 1e-12
+    kern = {}
+    for q, r in zip(*np.nonzero(hd <= k)):
+        kern[(int(q - q0), int(r - r0))] = G[q, r]
+    return kern, int(hd[sup].max()), int(sup.sum())
+
+
+def apply_stencil(lat, kern, psi):
+    out = np.zeros_like(psi)
+    for (dq, dr), B in kern.items():
+        out += np.roll(np.einsum("ij,abj->abi", B, psi), (dq, dr), axis=(0, 1))
+    return out
 
 
 def packet(lat, q0, d, sigma):
@@ -214,6 +284,42 @@ def hom_scan(Lq, Lr, sigma, delays, gap):
         print(f"{tau:>5} {ov:8.4f} {row[0]:12.4f} {row[1]:8.4f} {row[2]:8.4f}")
 
 
+def check_integer_timestep():
+    import time
+    print("integer time step k: exact FFT jump vs k sequential steps (uniform massive lattice)")
+    lat = Lattice(64, 64)
+    lat.m[:] = 0.35
+    lat.k[:] = 0.2
+    lat.V[:] = 0.05
+    rng = np.random.default_rng(1)
+    psi0 = rng.normal(size=(64, 64, D)) + 1j * rng.normal(size=(64, 64, D))
+    psi0 /= np.linalg.norm(psi0)
+    print(f"{'k':>5} {'max|diff|':>10} {'t_seq(s)':>9} {'t_jump(s)':>9} {'speedup':>8}")
+    for k in (1, 4, 16, 64, 256):
+        t0 = time.perf_counter()
+        a = psi0
+        for _ in range(k):
+            a = step1(lat, a)
+        t1 = time.perf_counter()
+        b = jump(lat, psi0, k)
+        t2 = time.perf_counter()
+        print(f"{k:>5} {np.abs(a - b).max():10.1e} {t1 - t0:9.4f} {t2 - t1:9.4f} {(t1 - t0) / (t2 - t1):8.1f}")
+    lat2 = Lattice(41, 41)
+    lat2.m[:] = 0.35
+    lat2.k[:] = 0.2
+    for k in (1, 3, 6):
+        kern, radius, nsup = kstep_stencil(lat2, k)
+        a = lat2_psi = rng.normal(size=(41, 41, D)) + 0j
+        for _ in range(k):
+            a = step1(lat2, a)
+        b = apply_stencil(lat2, kern, lat2_psi)
+        print(f"stencil k={k}: support radius {radius} (= k), sites {nsup} "
+              f"(hexagon 3k^2+3k+1 = {3 * k * k + 3 * k + 1}), max|stencil - steps| = {np.abs(a - b).max():.1e}")
+    lat3, c = hom_setup(48, 2, 0, math.pi / 4)
+    print(f"non-uniform lattice (scattering strip) -> fallback to exact steps: uniform={is_uniform(lat3)}")
+    print()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--Lq", type=int, default=160)
@@ -225,6 +331,7 @@ def main():
     o = ap.parse_args()
 
     check_light_cone()
+    check_integer_timestep()
     for U in (0.0, o.U):
         res = check_tensor_vs_free(U=U)
         for st, (pt, pf, z, nrm) in res.items():
