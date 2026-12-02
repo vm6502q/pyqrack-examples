@@ -45,6 +45,13 @@
 #
 # Everything is numpy rolls and site-local DxD products, so each step maps
 # 1:1 onto an OpenCL kernel (one work-item per site per direction).
+#
+# Sparse grids (Culler): tile-based culling updates only tiles holding
+# amplitude plus their neighbors. The exact light cone makes this EXACT at
+# threshold 0 (bitwise equal to the dense step); compute scales with the
+# occupied region, not the grid. An optional threshold drops negligible
+# tiles and records the discarded norm. Note jump() (FFT) fills the grid
+# with roundoff, so after a jump use a small threshold to re-sparsify.
 
 import argparse
 import math
@@ -221,6 +228,153 @@ def apply_stencil(lat, kern, psi):
     return out
 
 
+# ------------------------------------------------------- sparse-grid culling
+
+class Culler:
+    """Tile-based culling for single-particle steps on large, sparse grids.
+
+    The grid is split into tiles of B sites per axis (each grid dimension
+    must be a multiple of B). A step updates only ACTIVE tiles: tiles holding
+    any amplitude, dilated by one tile in every direction. Because the walk
+    moves content at most one site per step and B >= 1, nothing can reach a
+    non-active tile in one step, so with threshold = 0 the result is EXACT
+    (bitwise equal to the dense step). Each active tile is gathered with a
+    1-site halo (periodic), coined, shifted, and its interior written back
+    in place. Compute is O(active sites), not O(grid).
+
+    threshold > 0 additionally drops tiles whose max site probability is at
+    or below it (useful after an FFT jump, which leaves ~1e-30 roundoff
+    everywhere); the discarded probability is accumulated in self.discarded.
+    Memory is still a dense array; tile-dictionary storage would also make
+    memory O(active), and is the natural next step."""
+
+    def __init__(self, lat, B=16, threshold=0.0):
+        for L in lat.shape:
+            assert L % B == 0, f"grid dimension {L} is not a multiple of tile size {B}"
+        self.lat, self.B, self.threshold = lat, B, threshold
+        self.nt = tuple(L // B for L in lat.shape)
+        self.discarded = 0.0
+        self.active_history = []
+        d = lat.dims
+        self._offs = [o for o in np.ndindex(*([3] * d))]
+
+    def _tile_view(self, a):
+        # (L0, L1, ...) -> (nt0, B, nt1, B, ...)
+        shp = []
+        for n in self.nt:
+            shp += [n, self.B]
+        return a.reshape(shp)
+
+    def _scan(self, psi):
+        """One full-grid occupancy scan (first step only)."""
+        d = self.lat.dims
+        p = (np.abs(psi) ** 2).sum(-1)
+        tmax = self._tile_view(p).max(axis=tuple(range(1, 2 * d, 2)))
+        if self.threshold > 0:
+            for t in np.argwhere((tmax > 0) & (tmax <= self.threshold)):
+                sl = tuple(slice(i * self.B, (i + 1) * self.B) for i in t)
+                self.discarded += float((np.abs(psi[sl]) ** 2).sum())
+                psi[sl] = 0
+        return tmax > self.threshold
+
+    def step(self, psi):
+        """One culled step, in place. After the first call, occupancy is
+        tracked from the tiles just written (only they can hold amplitude),
+        so no operation touches the whole grid."""
+        lat, B = self.lat, self.B
+        d = lat.dims
+        if getattr(self, "_occ", None) is None or getattr(self, "_psi_id", None) != id(psi):
+            self._occ = self._scan(psi)
+            self._psi_id = id(psi)
+        act = np.zeros_like(self._occ)
+        for o in self._offs:
+            act |= np.roll(self._occ, tuple(x - 1 for x in o), axis=tuple(range(d)))
+        tiles = np.argwhere(act)
+        n = len(tiles)
+        self.active_history.append(n / int(np.prod(self.nt)))
+        if n == 0:
+            return psi
+        ar = np.arange(B + 2)
+        idx = []
+        for a in range(d):
+            base = tiles[:, a] * B - 1
+            ia = (base[:, None] + ar[None, :]) % lat.shape[a]
+            idx.append(ia.reshape((n,) + tuple(B + 2 if i == a else 1 for i in range(d))))
+        idx = tuple(idx)
+        patch = psi[idx]                          # (n, B+2, ..., D)
+        coin = lat.coin()[idx]                    # (n, B+2, ..., D, D)
+        patch = np.einsum("...ij,...j->...i", coin, patch)
+        out = np.empty((n,) + (B,) * d + (lat.D,), dtype=psi.dtype)
+        for k, v in enumerate(lat.geo.dirs):
+            src = (slice(None),) + tuple(slice(1 - va, 1 - va + B) for va in v) + (k,)
+            out[(Ellipsis, k)] = patch[src]
+        prob = (np.abs(out) ** 2).sum(-1)
+        tmax = prob.reshape(n, -1).max(axis=1)
+        if self.threshold > 0:
+            drop = (tmax > 0) & (tmax <= self.threshold)
+            if drop.any():
+                self.discarded += float(prob[drop].sum())
+                out[drop] = 0
+                tmax[drop] = 0
+        ib = np.arange(B)
+        widx = []
+        for a in range(d):
+            ia = tiles[:, a][:, None] * B + ib[None, :]
+            widx.append(ia.reshape((n,) + tuple(B if i == a else 1 for i in range(d))))
+        psi[tuple(widx)] = out
+        occ = np.zeros_like(self._occ)
+        keep = tiles[tmax > 0]
+        occ[tuple(keep.T)] = True
+        self._occ = occ
+        return psi
+
+
+def check_culling(dims, quick=True):
+    """Exactness vs the dense step, then speed on a large sparse grid."""
+    rng = np.random.default_rng(3)
+    shape = {1: (256,), 2: (64, 64), 3: (32, 32, 32)}[dims]
+    lat = Lattice(shape)
+    lat.m[:] = 0.35
+    lat.k[:] = 0.2
+    lat.V[:] = 0.05 * np.cos(lat.x[0] / 5.0)
+    c = tuple(L // 2 for L in shape)
+    psi = np.zeros(shape + (lat.D,), complex)
+    psi[c] = rng.normal(size=lat.D) + 1j * rng.normal(size=lat.D)
+    psi /= np.linalg.norm(psi)
+    a = psi.copy()
+    cul = Culler(lat, B=8)
+    b = psi.copy()
+    steps = {1: 100, 2: 40, 3: 20}[dims]
+    for _ in range(steps):
+        a = step1(lat, a)
+        b = cul.step(b)
+    print(f"  culling exactness ({shape}, {steps} steps from a point): max|culled - dense| = "
+          f"{np.abs(a - b).max():.1e}, final active fraction {cul.active_history[-1]:.3f}")
+    if quick:
+        return
+    big = {1: (1 << 16,), 2: (512, 512), 3: (64, 64, 64)}[dims]
+    lat = Lattice(big)
+    lat.m[:] = 0.35
+    lat.k[:] = 0.2
+    c = tuple(L // 2 for L in big)
+    psi0 = np.zeros(big + (lat.D,), complex)
+    psi0[c] = 1 / math.sqrt(lat.D)
+    steps = {1: 400, 2: 60, 3: 12}[dims]
+    t0 = time.perf_counter()
+    a = psi0.copy()
+    for _ in range(steps):
+        a = step1(lat, a)
+    t1 = time.perf_counter()
+    cul = Culler(lat, B=16 if dims < 3 else 8)
+    b = psi0.copy()
+    for _ in range(steps):
+        b = cul.step(b)
+    t2 = time.perf_counter()
+    print(f"  culling speed ({big}, {steps} steps from a point): dense {t1 - t0:.2f}s, culled {t2 - t1:.2f}s, "
+          f"speedup {(t1 - t0) / (t2 - t1):.1f}x, active fraction {cul.active_history[0]:.4f} -> "
+          f"{cul.active_history[-1]:.4f}, max|diff| {np.abs(a - b).max():.1e}")
+
+
 # ----------------------------------------------------- states and statistics
 
 def packet(lat, x0, d, sigma):
@@ -377,6 +531,7 @@ def main():
     ap.add_argument("--gap", type=int, default=20)
     ap.add_argument("--delays", type=str, default="0,4,8,16,24")
     ap.add_argument("--U", type=float, default=1.0, help="contact interaction for the tensor check")
+    ap.add_argument("--cull-bench", action="store_true", help="also time culled vs dense on large sparse grids")
     o = ap.parse_args()
 
     for dims in [int(x) for x in o.dims.split(",")]:
@@ -385,6 +540,7 @@ def main():
               f"{int(g.K[0].sum())} at 60 degrees per direction")
         check_light_cone(dims, {1: 12, 2: 10, 3: 6}[dims])
         check_integer_timestep(dims)
+        check_culling(dims, quick=not o.cull_bench)
         for U in (0.0, o.U):
             res = check_tensor_vs_free(dims, U)
             for st, (pt, pf, z, nrm) in res.items():
