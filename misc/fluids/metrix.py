@@ -62,6 +62,10 @@
 # time-filtered density rho_bar as a second tile channel), and tunneling
 # surgery (a forbidden-site mask -> full-reflection coin). Each reproduces
 # its standalone script (compress.py, viscous_walk.py, no_tunnel.py).
+# Active tiles come from an occupied-tile list maintained from each step's
+# output (dilated by the 3^d neighbor offsets and deduplicated), so per-step
+# cost scales with the fluid's extent, not the grid; the dense tile table is
+# used only for O(1) slot lookups.
 
 import argparse
 import math
@@ -412,6 +416,12 @@ class SparseWalk:
         self.active_history = []
         self._offs = [tuple(x - 1 for x in o) for o in np.ndindex(*([3] * self.dims))]
         self._center = self._offs.index((0,) * self.dims)
+        self._off_arr = np.array(self._offs, dtype=np.int64)          # (3^d, d)
+        self._nt_arr = np.array(self.nt, dtype=np.int64)
+        # ACTIVE-TILE LIST: coordinates of occupied tiles (tiles holding a
+        # slot), maintained from each step's output, so finding the active
+        # set never scans the tile table
+        self.occ = np.zeros((0, self.dims), dtype=np.int64)
         g = self.geo
         self.Q = g.Q.astype(self.rdtype)
         self.QT = np.ascontiguousarray(self.Q.T)
@@ -467,6 +477,20 @@ class SparseWalk:
         f = self.fields[name]
         return f(*X) if callable(f) else f
 
+    def _rebuild_occ(self):
+        """Cold path (set_region / from_dense / pruning): one table scan."""
+        self.occ = np.argwhere(self.tidx > 0).astype(np.int64)
+
+    def _active_tiles(self):
+        """Occupied tiles dilated by one tile, deduplicated, in row-major
+        order. Cost O(occupied * 3^d * log), independent of the grid size."""
+        if len(self.occ) == 0:
+            return self.occ
+        cand = (self.occ[:, None, :] + self._off_arr[None, :, :]) % self._nt_arr
+        lin = np.ravel_multi_index(tuple(cand.reshape(-1, self.dims).T), self.nt)
+        lin = np.unique(lin)
+        return np.stack(np.unravel_index(lin, self.nt), axis=1).astype(np.int64)
+
     def _neighbor_slots(self, tiles):
         return [self.tidx[tuple((tiles[:, a] + o[a]) % self.nt[a] for a in range(self.dims))]
                 for o in self._offs]
@@ -510,6 +534,7 @@ class SparseWalk:
         self.pool[(self.tidx[t],) + l] = values.astype(self.dtype)
         if self.rbar is not None:
             self.rbar[(self.tidx[t],) + l] = (np.abs(values) ** 2).sum(-1)
+        self._rebuild_occ()
 
     def from_dense(self, psi):
         self.set_region((0,) * self.dims, psi)
@@ -529,6 +554,7 @@ class SparseWalk:
             if not np.any(self.pool[s_]) and (self.rbar is None or not np.any(self.rbar[s_])):
                 self.tidx[tuple(t)] = 0
                 self.free.append(int(s_))
+        self._rebuild_occ()
 
     def norm(self):
         used = np.unique(self.tidx[self.tidx > 0])
@@ -537,11 +563,7 @@ class SparseWalk:
     # -- one step
     def step(self):
         B, d, D, g = self.B, self.dims, self.D, self.geo
-        occ = self.tidx > 0
-        act = np.zeros_like(occ)
-        for o in self._offs:
-            act |= np.roll(occ, o, axis=tuple(range(d)))
-        tiles = np.argwhere(act)
+        tiles = self._active_tiles()
         n = len(tiles)
         self.active_history.append(n / int(np.prod(self.nt)))
         if n == 0:
@@ -604,6 +626,7 @@ class SparseWalk:
         self.pool[cur[keep]] = out[keep]
         if rb_new is not None:
             self.rbar[cur[keep]] = rb_new[keep]
+        self.occ = tiles[keep]   # the new occupied set is exactly the kept tiles
 
 
 def check_sparse(big=False):
