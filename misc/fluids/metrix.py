@@ -57,6 +57,11 @@
 # NanoVDB/SPGrid layout), coin computed on the fly from field functions, so
 # memory and compute are both O(occupied tiles) and the grid can be far
 # larger than RAM would allow densely. Exact at threshold 0.
+# SparseWalk also carries the fluid knobs as site-local terms: pressure
+# (W = g (s rho)^(gamma-1)), viscosity (W = kappa s d(rho_bar), with the
+# time-filtered density rho_bar as a second tile channel), and tunneling
+# surgery (a forbidden-site mask -> full-reflection coin). Each reproduces
+# its standalone script (compress.py, viscous_walk.py, no_tunnel.py).
 
 import argparse
 import math
@@ -357,7 +362,15 @@ class SparseWalk:
     non-active tile in one step)."""
 
     def __init__(self, shape, B=8, m=0.0, k=0.0, V=0.0, lapse=1.0, threshold=0.0,
-                 dtype=np.complex128):
+                 dtype=np.complex128, pressure=None, viscosity=None, reflect=None):
+        """pressure  = dict(g, gamma=2, scale): W += g * (scale*rho)**(gamma-1)
+                       (conservative equation of state, see compress.py)
+        viscosity = dict(kappa, alpha=0.05, scale): W += kappa*scale*(rbar_new - rbar_old),
+                       rbar = time-filtered density (see viscous_walk.py)
+        reflect   = callable(*coords) -> bool mask of classically forbidden
+                       sites: full-reflection coin there (see no_tunnel.py)
+        rho is the per-site probability |psi|^2; `scale` converts it to the
+        density units the knob is calibrated in (e.g. number of sites)."""
         self.shape = tuple(shape)
         self.dims = len(self.shape)
         for L in self.shape:
@@ -367,9 +380,12 @@ class SparseWalk:
         self.B, self.threshold, self.dtype = B, threshold, dtype
         self.nt = tuple(L // B for L in self.shape)
         self.fields = dict(m=m, k=k, V=V, lapse=lapse)
-        self.uniform = all(not callable(f) for f in self.fields.values())
+        self.pressure, self.viscosity, self.reflect = pressure, viscosity, reflect
+        self.uniform = all(not callable(f) for f in self.fields.values()) and reflect is None
         self.tidx = np.zeros(self.nt, dtype=np.int64)
         self.pool = np.zeros((1,) + (B,) * self.dims + (self.D,), dtype)
+        # second channel (same slots): time-filtered density for viscosity
+        self.rbar = np.zeros((1,) + (B,) * self.dims) if viscosity else None
         self.free = []
         self.discarded = 0.0
         self.active_history = []
@@ -385,6 +401,8 @@ class SparseWalk:
             grow = max(need, start)  # amortized doubling
             self.pool = np.concatenate(
                 [self.pool, np.zeros((grow,) + self.pool.shape[1:], self.dtype)])
+            if self.rbar is not None:
+                self.rbar = np.concatenate([self.rbar, np.zeros((grow,) + self.rbar.shape[1:])])
             self.free.extend(range(start + grow - 1, start - 1, -1))
         return np.array([self.free.pop() for _ in range(count)], dtype=np.int64)
 
@@ -409,6 +427,8 @@ class SparseWalk:
             self.pool[slots] = 0
             self.tidx[tuple(new.T)] = slots
         self.pool[(self.tidx[t],) + l] = values
+        if self.rbar is not None:
+            self.rbar[(self.tidx[t],) + l] = (np.abs(values) ** 2).sum(-1)
 
     def from_dense(self, psi):
         self.set_region((0,) * self.dims, psi)
@@ -425,7 +445,7 @@ class SparseWalk:
     def _prune_all(self):
         for t in np.argwhere(self.tidx > 0):
             s_ = self.tidx[tuple(t)]
-            if not np.any(self.pool[s_]):
+            if not np.any(self.pool[s_]) and (self.rbar is None or not np.any(self.rbar[s_])):
                 self.tidx[tuple(t)] = 0
                 self.free.append(int(s_))
 
@@ -471,25 +491,54 @@ class SparseWalk:
             ph = self._ph
         else:
             full = np.broadcast_arrays(*X)
-            ph = self._phases(*[self._field(f, full) for f in ("m", "k", "V", "lapse")])
+            fm, fk, fV, fl = [np.broadcast_to(self._field(f, full), full[0].shape).astype(float)
+                              for f in ("m", "k", "V", "lapse")]
+            if self.reflect is not None:
+                mask = np.broadcast_to(self.reflect(*full), full[0].shape)
+                fm = np.where(mask, math.pi / 2, fm)   # coin = -i R: full reflection
+                fk = np.where(mask, 0.0, fk)
+                fV = np.where(mask, 0.0, fV)
+                fl = np.where(mask, 1.0, fl)
+            ph = self._phases(fm, fk, fV, fl)
         Q = g.Q
         patch = np.einsum("ij,...j->...i", Q, ph * np.einsum("ji,...j->...i", Q, patch))
         out = np.empty((n,) + (B,) * d + (self.D,), self.dtype)
         for kk, v in enumerate(g.dirs):
             src = (slice(None),) + tuple(slice(1 - va, 1 - va + B) for va in v) + (kk,)
             out[(Ellipsis, kk)] = patch[src]
-        prob = (np.abs(out) ** 2).sum(-1).reshape(n, -1)
+        cur = self.tidx[tuple(tiles.T)]
+        site_p = (np.abs(out) ** 2).sum(-1)            # (n, B, ..., B)
+        rb_new = None
+        if self.pressure or self.viscosity:
+            W = np.zeros(site_p.shape)
+            if self.pressure:
+                pr = self.pressure
+                W += pr["g"] * (pr.get("scale", 1.0) * site_p) ** (pr.get("gamma", 2.0) - 1)
+            if self.viscosity:
+                vi = self.viscosity
+                a = vi.get("alpha", 0.05)
+                rb_old = self.rbar[cur]                  # empty tiles -> sentinel zeros
+                rb_new = (1 - a) * rb_old + a * site_p
+                W += vi["kappa"] * vi.get("scale", 1.0) * (rb_new - rb_old)
+            out *= np.exp(-1j * W)[..., None]
+        prob = site_p.reshape(n, -1)
         tmax = prob.max(axis=1)
         if self.threshold > 0:
             drop = (tmax > 0) & (tmax <= self.threshold)
             self.discarded += float(prob[drop].sum())
+            out[drop] = 0
             tmax[drop] = 0
         keep = tmax > 0
-        cur = self.tidx[tuple(tiles.T)]
+        if rb_new is not None:  # a tile also lives while its filtered density does
+            keep |= rb_new.reshape(n, -1).max(axis=1) > 1e-30
         # free tiles that emptied
         gone = (~keep) & (cur > 0)
         if gone.any():
-            self.free.extend(int(s_) for s_ in cur[gone])
+            gslots = cur[gone]
+            self.pool[gslots] = 0
+            if self.rbar is not None:
+                self.rbar[gslots] = 0
+            self.free.extend(int(s_) for s_ in gslots)
             self.tidx[tuple(tiles[gone].T)] = 0
         # allocate tiles that just became occupied
         newt = keep & (cur == 0)
@@ -497,6 +546,8 @@ class SparseWalk:
             cur[newt] = self._alloc(int(newt.sum()))
             self.tidx[tuple(tiles[newt].T)] = cur[newt]
         self.pool[cur[keep]] = out[keep]
+        if rb_new is not None:
+            self.rbar[cur[keep]] = rb_new[keep]
 
 
 def check_sparse(big=False):
@@ -538,6 +589,118 @@ def check_sparse(big=False):
         print(f"  sparse {label} ({steps} steps from a point): {dt:.2f}s, "
               f"storage {nb['pool_bytes'] / 2**20:.1f} MiB pool + {nb['table_bytes'] / 2**20:.1f} MiB table "
               f"vs {nb['dense_equivalent'] / 2**30:.1f} GiB dense; norm {sw.norm():.12f}")
+
+
+def check_sparse_physics(big=False):
+    """SparseWalk with pressure, viscosity and surgery vs dense references
+    that follow compress.py, viscous_walk.py and no_tunnel.py step for step."""
+    # pressure: bump on a uniform k = 0 background (compress.py)
+    L, m, g = 3000, 0.3, 0.01
+    lat = Lattice((L,))
+    lat.m[:] = m
+    x = lat.x[0].astype(float)
+    amp = np.sqrt(1 + 0.05 * np.exp(-((x - L // 2) ** 2) / (2 * 40.0 ** 2)))
+    psi = np.stack([amp, amp], -1).astype(complex) / math.sqrt(2)
+    psi /= np.linalg.norm(psi)
+    sw = SparseWalk((L,), B=8, m=m, pressure=dict(g=g, gamma=2.0, scale=L)).from_dense(psi)
+    a = psi.copy()
+    for _ in range(400):
+        a = step1(lat, a)
+        a *= np.exp(-1j * g * L * (np.abs(a) ** 2).sum(-1))[:, None]
+        sw.step()
+    print(f"  pressure  (vs compress.py loop, 400 steps):     max|sparse - dense| = "
+          f"{np.abs(sw.to_dense() - a).max():.1e}, norm {sw.norm():.12f}")
+
+    # viscosity: breathing packet in a harmonic trap (viscous_walk.py)
+    L, kappa, alpha, ktrap = 800, 0.1, 0.05, 1e-5
+    lat = Lattice((L,))
+    lat.m[:] = m
+    x = lat.x[0].astype(float)
+    Vt = lambda X: 0.5 * ktrap * (X - L // 2) ** 2
+    lat.V[:] = Vt(x)
+    import viscous_walk as vw
+    ks, w, up, dn = vw.branch_vectors(L, m)
+    env = np.exp(-(ks ** 2) * 100.0) * np.exp(-1j * ks * (L // 2))
+    psi = np.fft.ifft(env[:, None] * up, axis=0)
+    psi /= np.linalg.norm(psi)
+    sw = SparseWalk((L,), B=8, m=m, V=Vt, viscosity=dict(kappa=kappa, alpha=alpha, scale=L)).from_dense(psi)
+    a = psi.copy()
+    rbar = (np.abs(a) ** 2).sum(-1)
+    for _ in range(3000):
+        a = step1(lat, a)
+        r = (np.abs(a) ** 2).sum(-1)
+        new = (1 - alpha) * rbar + alpha * r
+        a *= np.exp(-1j * kappa * L * (new - rbar))[:, None]
+        rbar = new
+        sw.step()
+    wid = lambda p: float(np.sqrt(((np.abs(p) ** 2).sum(-1) * (x - L // 2) ** 2).sum()))
+    print(f"  viscosity (vs viscous_walk.py loop, 3000 steps): max|sparse - dense| = "
+          f"{np.abs(sw.to_dense() - a).max():.1e}, width {wid(sw.to_dense()):.2f} (dense {wid(a):.2f})")
+
+    # surgery: step barrier forbidden at the packet energy (no_tunnel.py)
+    import no_tunnel as nt  # noqa: F401  (same construction as Part 2 there)
+    L, width, V0 = 600, 6, 0.4425
+    c = L // 2
+    lat = Lattice((L,))
+    bar = (lat.x[0] >= c) & (lat.x[0] < c + width)
+    lat.m[:] = np.where(bar, math.pi / 2, m)
+    lat.V[:] = 0.0
+    ks, w, up, dn = vw.branch_vectors(L, m)
+    env = np.exp(-((ks - 0.6) ** 2) * 625.0) * np.exp(-1j * ks * (L // 4))
+    psi = np.fft.ifft(env[:, None] * up, axis=0)
+    psi /= np.linalg.norm(psi)
+    sw = SparseWalk((L,), B=8, m=m, V=lambda X: np.where((X >= c) & (X < c + width), V0, 0.0),
+                    reflect=lambda X: (X >= c) & (X < c + width)).from_dense(psi)
+    a = psi.copy()
+    nsteps = 300  # long enough to hit the barrier, short enough not to wrap the ring
+    for _ in range(nsteps):
+        a = step1(lat, a)
+        sw.step()
+    d_ = sw.to_dense()
+    lat_q = Lattice((L,))  # quantum control: same barrier as a potential, no surgery
+    lat_q.m[:] = m
+    lat_q.V[:] = np.where(bar, V0, 0.0)
+    q = psi.copy()
+    for _ in range(nsteps):
+        q = step1(lat_q, q)
+    tr = lambda p_: float((np.abs(p_[c + width + 5:c + width + 200]) ** 2).sum())
+    print(f"  surgery   (vs no_tunnel.py construction, {nsteps} steps): max|sparse - dense| = "
+          f"{np.abs(d_ - a).max():.1e}, transmitted {tr(d_):.1e} (quantum walk without surgery: {tr(q):.4f})")
+
+    if not big:
+        return
+    # all three at once on a large sparse 2D grid
+    N = 4096
+    R, ctr = 60, (N // 2 + 160, N // 2)
+    wall = lambda X, Y: (X - ctr[0]) ** 2 + (Y - ctr[1]) ** 2 < R * R  # forbidden disk
+    sw = SparseWalk((N, N), B=16, m=0.3, k=0.15, reflect=wall,
+                    pressure=dict(g=0.002, gamma=2.0, scale=4096.0),
+                    viscosity=dict(kappa=0.05, alpha=0.05, scale=4096.0))
+    box = 64
+    X, Y = np.meshgrid(np.arange(box), np.arange(box), indexing="ij")
+    env = np.exp(-((X - box / 2) ** 2 + (Y - box / 2) ** 2) / (2 * 10.0 ** 2))
+    blob = np.zeros((box, box, 6), complex)
+    blob[..., 0] = env  # moving along +x toward the disk
+    blob /= np.linalg.norm(blob)
+    sw.set_region((N // 2 - box // 2, N // 2 - box // 2), blob)
+    t0 = time.perf_counter()
+    steps = 300
+    for _ in range(steps):
+        sw.step()
+    dt = time.perf_counter() - t0
+    dd = np.zeros((1,))
+    inside = 0.0
+    for t in np.argwhere(sw.tidx > 0):
+        xs = t[0] * 16 + np.arange(16)
+        ys = t[1] * 16 + np.arange(16)
+        XX, YY = np.meshgrid(xs, ys, indexing="ij")
+        msk = (XX - ctr[0]) ** 2 + (YY - ctr[1]) ** 2 < (R - 2) ** 2
+        inside += float((np.abs(sw.pool[sw.tidx[tuple(t)]]) ** 2).sum(-1)[msk].sum())
+    nb = sw.nbytes()
+    print(f"  combined 2D {N}^2 (pressure + viscosity + reflecting disk, {steps} steps): {dt:.1f}s, "
+          f"norm {sw.norm():.12f}, probability >1 site inside the disk {inside:.1e}, "
+          f"storage {(nb['pool_bytes'] + sw.rbar.nbytes) / 2**20:.1f} MiB vs "
+          f"{nb['dense_equivalent'] / 2**30:.1f} GiB dense")
 
 
 def check_culling(dims, quick=True):
@@ -764,6 +927,8 @@ def main():
         print()
     print("=== sparse tile storage (SparseWalk)")
     check_sparse(big=o.sparse_bench)
+    print("=== SparseWalk physics knobs: pressure, viscosity, tunneling surgery")
+    check_sparse_physics(big=o.sparse_bench)
 
 
 if __name__ == "__main__":
