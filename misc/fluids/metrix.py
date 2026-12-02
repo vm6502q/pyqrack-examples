@@ -52,6 +52,11 @@
 # occupied region, not the grid. An optional threshold drops negligible
 # tiles and records the discarded norm. Note jump() (FFT) fills the grid
 # with roundoff, so after a jump use a small threshold to re-sparsify.
+#
+# Sparse STORAGE (SparseWalk): tile pool + small tile table + free list (the
+# NanoVDB/SPGrid layout), coin computed on the fly from field functions, so
+# memory and compute are both O(occupied tiles) and the grid can be far
+# larger than RAM would allow densely. Exact at threshold 0.
 
 import argparse
 import math
@@ -329,6 +334,212 @@ class Culler:
         return psi
 
 
+
+class SparseWalk:
+    """Single-particle walk with SPARSE TILE STORAGE (memory and compute both
+    O(occupied tiles), independent of the grid size).
+
+    GPU-friendly layout (the NanoVDB / SPGrid pattern):
+      pool[slot, (B,)*d, D]  contiguous buffer of occupied tiles; slot 0 is a
+                             permanent all-zeros sentinel
+      tidx[tile coords]      small dense tile table: slot, 0 = empty
+                             (B**d times smaller than the grid)
+      free                   stack of reusable slots
+    One step: for each active tile (occupied tiles dilated by one tile), gather
+    the tile plus a 1-site halo through tidx (empty -> sentinel zeros), apply
+    the coin, shift, write back. Tiles that end up empty return their slot.
+    On a GPU: one work-group per active tile, halo in local memory.
+
+    No dense per-site arrays at all: the coin is computed ON THE FLY from the
+    fields m, k, V, lapse, each a constant or a vectorized function of the
+    integer coordinate arrays, and applied as psi' = Q (exp(-i lam) * (Q^T psi)).
+    With threshold = 0 the evolution is exact (light cone: nothing reaches a
+    non-active tile in one step)."""
+
+    def __init__(self, shape, B=8, m=0.0, k=0.0, V=0.0, lapse=1.0, threshold=0.0,
+                 dtype=np.complex128):
+        self.shape = tuple(shape)
+        self.dims = len(self.shape)
+        for L in self.shape:
+            assert L % B == 0, f"grid dimension {L} is not a multiple of tile size {B}"
+        self.geo = Geometry(self.dims)
+        self.D = self.geo.D
+        self.B, self.threshold, self.dtype = B, threshold, dtype
+        self.nt = tuple(L // B for L in self.shape)
+        self.fields = dict(m=m, k=k, V=V, lapse=lapse)
+        self.uniform = all(not callable(f) for f in self.fields.values())
+        self.tidx = np.zeros(self.nt, dtype=np.int64)
+        self.pool = np.zeros((1,) + (B,) * self.dims + (self.D,), dtype)
+        self.free = []
+        self.discarded = 0.0
+        self.active_history = []
+        self._offs = [tuple(x - 1 for x in o) for o in np.ndindex(*([3] * self.dims))]
+        if self.uniform:
+            self._ph = self._phases(*[self.fields[f] for f in ("m", "k", "V", "lapse")])
+
+    # -- storage
+    def _alloc(self, count):
+        need = count - len(self.free)
+        if need > 0:
+            start = self.pool.shape[0]
+            grow = max(need, start)  # amortized doubling
+            self.pool = np.concatenate(
+                [self.pool, np.zeros((grow,) + self.pool.shape[1:], self.dtype)])
+            self.free.extend(range(start + grow - 1, start - 1, -1))
+        return np.array([self.free.pop() for _ in range(count)], dtype=np.int64)
+
+    def nbytes(self):
+        used = self.pool.shape[0] - len(self.free)
+        return dict(pool_bytes=self.pool.nbytes, used_tiles=used - 1,
+                    table_bytes=self.tidx.nbytes,
+                    dense_equivalent=int(np.prod(self.shape)) * self.D * np.dtype(self.dtype).itemsize)
+
+    def set_region(self, lo, values):
+        """Write a box of values (shape box + (D,)) with lower corner lo."""
+        values = np.asarray(values, self.dtype)
+        box = values.shape[:-1]
+        coords = np.meshgrid(*[(lo[a] + np.arange(box[a])) % self.shape[a] for a in range(self.dims)],
+                             indexing="ij")
+        t = tuple(c // self.B for c in coords)
+        l = tuple(c % self.B for c in coords)
+        tiles = np.unique(np.stack([x.ravel() for x in t], 1), axis=0)
+        new = tiles[self.tidx[tuple(tiles.T)] == 0]
+        if len(new):
+            slots = self._alloc(len(new))
+            self.pool[slots] = 0
+            self.tidx[tuple(new.T)] = slots
+        self.pool[(self.tidx[t],) + l] = values
+
+    def from_dense(self, psi):
+        self.set_region((0,) * self.dims, psi)
+        self._prune_all()
+        return self
+
+    def to_dense(self):
+        out = np.zeros(self.shape + (self.D,), self.dtype)
+        for t in np.argwhere(self.tidx > 0):
+            sl = tuple(slice(i * self.B, (i + 1) * self.B) for i in t)
+            out[sl] = self.pool[self.tidx[tuple(t)]]
+        return out
+
+    def _prune_all(self):
+        for t in np.argwhere(self.tidx > 0):
+            s_ = self.tidx[tuple(t)]
+            if not np.any(self.pool[s_]):
+                self.tidx[tuple(t)] = 0
+                self.free.append(int(s_))
+
+    def norm(self):
+        used = np.unique(self.tidx[self.tidx > 0])
+        return float(np.sqrt((np.abs(self.pool[used]) ** 2).sum()))
+
+    # -- physics
+    def _phases(self, m, k, V, lapse):
+        g = self.geo
+        lam = np.asarray(lapse)[..., None] * (np.asarray(m)[..., None] * g.lam_R
+                                              + np.asarray(k)[..., None] * g.lam_K
+                                              + np.asarray(V)[..., None])
+        return np.exp(-1j * lam)
+
+    def _field(self, name, X):
+        f = self.fields[name]
+        return f(*X) if callable(f) else f
+
+    def step(self):
+        B, d, g = self.B, self.dims, self.geo
+        occ = self.tidx > 0
+        act = np.zeros_like(occ)
+        for o in self._offs:
+            act |= np.roll(occ, o, axis=tuple(range(d)))
+        tiles = np.argwhere(act)
+        n = len(tiles)
+        self.active_history.append(n / int(np.prod(self.nt)))
+        if n == 0:
+            return
+        ar = np.arange(B + 2)
+        T, Lc, X = [], [], []
+        for a in range(d):
+            ga = (tiles[:, a, None] * B - 1 + ar[None, :]) % self.shape[a]
+            shp = (n,) + tuple(B + 2 if i == a else 1 for i in range(d))
+            ga = ga.reshape(shp)
+            X.append(ga)
+            T.append(ga // B)
+            Lc.append(ga % B)
+        slot = self.tidx[tuple(T)]                     # empty -> 0 (sentinel zeros)
+        patch = self.pool[(slot,) + tuple(Lc)]         # (n, B+2, ..., D)
+        if self.uniform:
+            ph = self._ph
+        else:
+            full = np.broadcast_arrays(*X)
+            ph = self._phases(*[self._field(f, full) for f in ("m", "k", "V", "lapse")])
+        Q = g.Q
+        patch = np.einsum("ij,...j->...i", Q, ph * np.einsum("ji,...j->...i", Q, patch))
+        out = np.empty((n,) + (B,) * d + (self.D,), self.dtype)
+        for kk, v in enumerate(g.dirs):
+            src = (slice(None),) + tuple(slice(1 - va, 1 - va + B) for va in v) + (kk,)
+            out[(Ellipsis, kk)] = patch[src]
+        prob = (np.abs(out) ** 2).sum(-1).reshape(n, -1)
+        tmax = prob.max(axis=1)
+        if self.threshold > 0:
+            drop = (tmax > 0) & (tmax <= self.threshold)
+            self.discarded += float(prob[drop].sum())
+            tmax[drop] = 0
+        keep = tmax > 0
+        cur = self.tidx[tuple(tiles.T)]
+        # free tiles that emptied
+        gone = (~keep) & (cur > 0)
+        if gone.any():
+            self.free.extend(int(s_) for s_ in cur[gone])
+            self.tidx[tuple(tiles[gone].T)] = 0
+        # allocate tiles that just became occupied
+        newt = keep & (cur == 0)
+        if newt.any():
+            cur[newt] = self._alloc(int(newt.sum()))
+            self.tidx[tuple(tiles[newt].T)] = cur[newt]
+        self.pool[cur[keep]] = out[keep]
+
+
+def check_sparse(big=False):
+    rng = np.random.default_rng(5)
+    for dims, shape, steps in ((1, (256,), 80), (2, (64, 64), 30), (3, (32, 32, 32), 14)):
+        fm = lambda *X: 0.3 + 0.1 * np.sin(X[0] / 4.0)
+        fV = lambda *X: 0.05 * np.cos(sum(X) / 6.0)
+        lat = Lattice(shape)
+        lat.m[:] = fm(*lat.x)
+        lat.k[:] = 0.2
+        lat.V[:] = fV(*lat.x)
+        c = tuple(L // 2 for L in shape)
+        psi = np.zeros(shape + (lat.D,), complex)
+        psi[c] = rng.normal(size=lat.D) + 1j * rng.normal(size=lat.D)
+        psi /= np.linalg.norm(psi)
+        sw = SparseWalk(shape, B=8, m=fm, k=0.2, V=fV).from_dense(psi)
+        a = psi.copy()
+        for _ in range(steps):
+            a = step1(lat, a)
+            sw.step()
+        nb = sw.nbytes()
+        print(f"  sparse {dims}D {shape}, {steps} steps, site-dependent m and V: "
+              f"max|sparse - dense| = {np.abs(sw.to_dense() - a).max():.1e}, "
+              f"tiles used {nb['used_tiles']}, norm {sw.norm():.12f}")
+    if not big:
+        return
+    for shape, B, steps, label in (((1 << 24,), 64, 300, "1D 16.8M sites"),
+                                   ((16384, 16384), 16, 60, "2D 16384^2"),
+                                   ((512, 512, 512), 8, 20, "3D 512^3")):
+        dims = len(shape)
+        sw = SparseWalk(shape, B=B, m=0.35, k=0.2)
+        c = tuple(L // 2 for L in shape)
+        sw.set_region(c, np.full((1,) * dims + (sw.D,), 1 / math.sqrt(sw.D)))
+        t0 = time.perf_counter()
+        for _ in range(steps):
+            sw.step()
+        dt = time.perf_counter() - t0
+        nb = sw.nbytes()
+        print(f"  sparse {label} ({steps} steps from a point): {dt:.2f}s, "
+              f"storage {nb['pool_bytes'] / 2**20:.1f} MiB pool + {nb['table_bytes'] / 2**20:.1f} MiB table "
+              f"vs {nb['dense_equivalent'] / 2**30:.1f} GiB dense; norm {sw.norm():.12f}")
+
+
 def check_culling(dims, quick=True):
     """Exactness vs the dense step, then speed on a large sparse grid."""
     rng = np.random.default_rng(3)
@@ -532,6 +743,8 @@ def main():
     ap.add_argument("--delays", type=str, default="0,4,8,16,24")
     ap.add_argument("--U", type=float, default=1.0, help="contact interaction for the tensor check")
     ap.add_argument("--cull-bench", action="store_true", help="also time culled vs dense on large sparse grids")
+    ap.add_argument("--sparse-bench", action="store_true",
+                    help="also run SparseWalk on grids far too large to store densely")
     o = ap.parse_args()
 
     for dims in [int(x) for x in o.dims.split(",")]:
@@ -549,6 +762,8 @@ def main():
                 print(f"  tensor U={U:.1f} {st:8s} P_same={pt:.6f} free={pf:.6f} norm={nrm:.10f}{extra}{ref}")
         hom_scan(dims, o.sigma, o.gap, [int(x) for x in o.delays.split(",")])
         print()
+    print("=== sparse tile storage (SparseWalk)")
+    check_sparse(big=o.sparse_bench)
 
 
 if __name__ == "__main__":
