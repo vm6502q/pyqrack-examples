@@ -62,6 +62,9 @@
 # time-filtered density rho_bar as a second tile channel), and tunneling
 # surgery (a forbidden-site mask -> full-reflection coin). Each reproduces
 # its standalone script (compress.py, viscous_walk.py, no_tunnel.py).
+# Surgery is a toggle (tunneling_surgery, default on): off, the mask is
+# ignored and masked sites keep their fields, so a barrier given as V is a
+# finite one the fluid can quantum mechanically tunnel through.
 # Active tiles come from an occupied-tile list maintained from each step's
 # output (dilated by the 3^d neighbor offsets and deduplicated), so per-step
 # cost scales with the fluid's extent, not the grid. Tile -> slot lookups go
@@ -477,13 +480,18 @@ class SparseWalk:
     threshold 0."""
 
     def __init__(self, shape, B=8, m=0.0, k=0.0, V=0.0, lapse=1.0, threshold=0.0,
-                 dtype=None, pressure=None, viscosity=None, reflect=None):
+                 dtype=None, pressure=None, viscosity=None, reflect=None, tunneling_surgery=True):
         """pressure  = dict(g, gamma=2, scale): W += g * (scale*rho)**(gamma-1)
                        (conservative equation of state, see compress.py)
         viscosity = dict(kappa, alpha=0.05, scale): W += kappa*scale*(rbar_new - rbar_old),
                        rbar = time-filtered density (see viscous_walk.py)
         reflect   = callable(*coords) -> bool mask of classically forbidden
                        sites: full-reflection coin there (see no_tunnel.py)
+        tunneling_surgery = apply the reflect mask (default True). False
+                       ignores the mask: masked sites keep their fields, so a
+                       barrier given in V is finite and the fluid can tunnel
+                       through it (the uncut quantum walk). A mask with no V
+                       there is then transparent.
         Fields m, k, V, lapse: constants or vectorized callables(*coords).
         rho is the per-site probability |psi|^2; `scale` converts it to the
         density units the knob is calibrated in (e.g. number of sites)."""
@@ -498,8 +506,10 @@ class SparseWalk:
         self.B, self.threshold = B, threshold
         self.nt = tuple(L // B for L in self.shape)
         self.fields = dict(m=m, k=k, V=V, lapse=lapse)
-        self.pressure, self.viscosity, self.reflect = pressure, viscosity, reflect
-        self.uniform = all(not callable(f) for f in self.fields.values()) and reflect is None
+        self.pressure, self.viscosity = pressure, viscosity
+        self.tunneling_surgery = bool(tunneling_surgery)
+        self.reflect = reflect if self.tunneling_surgery else None  # surgery off: mask unused
+        self.uniform = all(not callable(f) for f in self.fields.values()) and self.reflect is None
         assert float(np.prod([float(n) for n in self.nt])) < 2.0 ** 62, "tile key space exceeds int64"
         self.table = TileHash()
         tile = (B,) * self.dims
@@ -854,12 +864,20 @@ def check_sparse_physics(big=False, dtype=np.complex128):
     lat_q = Lattice((L,), dtype=np.complex128)  # quantum control: same barrier as a potential, no surgery
     lat_q.m[:] = m
     lat_q.V[:] = np.where(bar, V0, 0.0)
+    # surgery toggled off: same mask and V, so it must reproduce the quantum control
+    sw_q = SparseWalk((L,), B=8, m=m, V=lambda X: np.where((X >= c) & (X < c + width), V0, 0.0),
+                      reflect=lambda X: (X >= c) & (X < c + width), tunneling_surgery=False,
+                      dtype=dtype).from_dense(psi)
     q = psi.copy()
     for _ in range(nsteps):
         q = step1(lat_q, q)
+        sw_q.step()
+    dq = sw_q.to_dense()
     tr = lambda p_: float((np.abs(p_[c + width + 5:c + width + 200]) ** 2).sum())
     print(f"  [{tag}] surgery   (vs no_tunnel.py construction, {nsteps} steps): max|sparse - dense(c128)| = "
-          f"{np.abs(d_ - a).max():.1e}, transmitted {tr(d_):.1e} (quantum walk without surgery: {tr(q):.4f})")
+          f"{np.abs(d_ - a).max():.1e}, transmitted {tr(d_):.1e}")
+    print(f"  [{tag}] surgery off (tunneling_surgery=False, vs dense quantum walk): max|sparse - dense(c128)| = "
+          f"{np.abs(dq - q).max():.1e}, transmitted {tr(dq):.4f} (dense {tr(q):.4f})")
 
     if not big:
         return
