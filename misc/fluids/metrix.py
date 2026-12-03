@@ -103,6 +103,10 @@ class Geometry:
         self.opp = [(i + self.D // 2) % self.D for i in range(self.D)]
         vec = np.array(self.dirs, float) @ g["basis"]
         n2 = (vec[0] @ vec[0])
+        # real-space unit hop directions, and the primitive -> real map in
+        # nearest-neighbor distances (the walk's velocity units)
+        self.unit = vec / math.sqrt(n2)
+        self.basis_nn = g["basis"] / math.sqrt(n2)
         R = np.zeros((self.D, self.D))
         K = np.zeros((self.D, self.D))
         for i in range(self.D):
@@ -660,6 +664,17 @@ class SparseWalk:
         self._prune_all()
         return self
 
+    def current_dense(self):
+        """Probability current j = sum_d e_d |psi_d|^2, shape (*shape, dims),
+        real-space axes, nearest-neighbor distances per step (e_d = geo.unit).
+        Each component hops exactly one site per step, so j summed over the
+        grid is exactly the last step's center-of-mass displacement, and
+        j / rho is the local fluid velocity (|j| <= rho). Instantaneous j
+        trembles at the Compton frequency (Zitterbewegung) wherever there is
+        negative-branch content; time-filter it for a smooth flow field."""
+        psi = self.to_dense()
+        return (np.abs(psi) ** 2) @ self.geo.unit
+
     def to_dense(self):
         out = np.zeros(self.shape + (self.D,), self.dtype)
         tiles, slots = self.tiles_and_slots()
@@ -878,6 +893,27 @@ def check_sparse_physics(big=False, dtype=np.complex128):
           f"{np.abs(d_ - a).max():.1e}, transmitted {tr(d_):.1e}")
     print(f"  [{tag}] surgery off (tunneling_surgery=False, vs dense quantum walk): max|sparse - dense(c128)| = "
           f"{np.abs(dq - q).max():.1e}, transmitted {tr(dq):.4f} (dense {tr(q):.4f})")
+
+    # current readout: sum of j == center-of-mass step, exactly (2D, all knobs on)
+    N2 = 64
+    g2 = Geometry(2)
+    pos = np.stack(np.meshgrid(np.arange(N2), np.arange(N2), indexing="ij"), -1).astype(float) @ g2.basis_nn
+    sw = SparseWalk((N2, N2), B=8, m=0.3, k=0.15, V=lambda X, Y: 0.05 * np.cos((X + Y) / 6.0),
+                    pressure=dict(g=0.02, gamma=2.0, scale=float(N2 * N2)),
+                    viscosity=dict(kappa=0.05, alpha=0.05, scale=float(N2 * N2)), dtype=dtype)
+    X, Y = np.meshgrid(np.arange(24), np.arange(24), indexing="ij")
+    blob = (np.exp(-((X - 12) ** 2 + (Y - 12) ** 2) / 18.0)[..., None]
+            * np.exp(1j * (0.4 * X[..., None] + 0.7 * np.arange(6))))
+    blob /= np.linalg.norm(blob)
+    sw.set_region((20, 20), blob)  # box [20, 44) + 16-step light cone stays off the torus seam
+    com = lambda: ((np.abs(sw.to_dense()) ** 2).sum(-1)[..., None] * pos).sum((0, 1))
+    prev, err = com(), 0.0
+    for _ in range(16):
+        sw.step()
+        x_ = com()
+        err = max(err, float(np.abs((x_ - prev) - sw.current_dense().sum((0, 1))).max()))
+        prev = x_
+    print(f"  [{tag}] current   (sum of j vs center-of-mass step, 16 steps, all knobs): max error {err:.1e} sites")
 
     if not big:
         return
