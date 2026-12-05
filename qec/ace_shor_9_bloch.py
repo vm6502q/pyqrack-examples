@@ -18,7 +18,7 @@
 # bound -- rotating the input or the code only redistributes fidelity around the sphere.
 #
 # Layouts:
-#   straddle : 3x3, wrap=False; 2 patches of 4 and 5
+#   straddle : 3x3; 2 patches of 4 and 5
 #
 # Usage: python3 ace_shor_9_bloch.py [shots] [module]
 # module: optional Python module to import QrackBridge from (default: pyqrack)
@@ -31,7 +31,7 @@ from collections import Counter
 from pyqrack import QrackSimulator
 
 LAYOUTS = {
-    "straddle": (9, dict(wrap=False), [[0, 1, 2], [3, 4, 5], [6, 7, 8]]),
+    "straddle": (9, dict(), [[0, 1, 2], [3, 4, 5], [6, 7, 8]]),
 }
 STATES = {
     "+z": (0, 0), "-z": (math.pi, 0), "+x": (math.pi / 2, 0), "-x": (math.pi / 2, math.pi),
@@ -95,7 +95,7 @@ def main():
     shots = int(sys.argv[1]) if len(sys.argv) > 1 else 2048
     mod = importlib.import_module(sys.argv[2] if len(sys.argv) > 2 else "pyqrack")
     for name, (n, kw, blocks) in LAYOUTS.items():
-        ace = lambda m, kw=kw: mod.QrackBridge(m, max_bonds=3, **kw)
+        ace = lambda m, kw=kw: mod.QrackAceBackend(m, **kw)
         exact = lambda m: QrackSimulator(m)
         print(f"{name}: {n} qubits {kw}, blocks {blocks}, {shots} shots per Pauli")
         print(f"   {'input':14s} {'<X_L>':>7s} {'<Y_L>':>7s} {'<Z_L>':>7s}   F")
