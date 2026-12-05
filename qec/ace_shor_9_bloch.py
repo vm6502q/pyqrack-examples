@@ -31,7 +31,7 @@ from collections import Counter
 from pyqrack import QrackSimulator
 
 LAYOUTS = {
-    "straddle": (9, dict(), [[0, 1, 2], [3, 4, 5], [6, 7, 8]]),
+    "straddle": (9, dict(long_range_rows=1, long_range_columns=1), [[0, 1, 2], [3, 4, 5], [6, 7, 8]]),
 }
 STATES = {
     "+z": (0, 0), "-z": (math.pi, 0), "+x": (math.pi / 2, 0), "-x": (math.pi / 2, math.pi),
