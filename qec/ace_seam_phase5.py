@@ -2,6 +2,9 @@
 # ace_seam_phase5.py -- 5-qubit PHASE-FLIP repetition code across an ACE seam,
 # with per-round correction.
 #
+# For example, run as
+# python3 ace_seam_phase5.py --init bell --gpu 1 --scan 1,2,4,8 --reps 2
+#
 # QrackAceBackend, user API only (h, s, adjs, u, x, z, cx, m, prob). No
 # injected noise: simulator noise=0, SDRP=0. The only error source is the
 # backend's inherent cross-patch seam channel. Z-basis information is
@@ -57,13 +60,29 @@
 #
 # Output: logical vs bare error at each round count in --scan, plus a fit of
 # error PER ROUND from P(R) = (1 - (1 - 2 eps)^R) / 2.
+#
+# Coherence witness (--init bell; added by Claude, everything above unchanged):
+# the error columns compare REF's Z value with the decoded X-basis value of the
+# data -- the PROTECTED quantity. On its own that correlation is classical (a
+# measure-and-prepare channel in the X basis keeps it perfectly). So every
+# round count also runs --shots shots of the conjugate correlator, with no
+# decoding at all:
+#     C_X = <Z_REF * (decoded X-basis value)> = 1 - 2 * error   (protected)
+#     C_Z = <X_REF * Z-basis parity of the data>                (Z basis; not
+#           corrected, and not needing it if the seam's Z basis is clean)
+# The parity is taken over the data plus any spectator the traffic spread it
+# to (tracked exactly: CX(c, t) adds/removes c when t is in it; gates that
+# would move a data qubit out of it are skipped, like the frame rule).
+# Any separable REF/logical state has |C_X| + |C_Z| <= 1, so W = C_X + C_Z > 1
+# certifies the logical qubit is still ENTANGLED with REF: real coherence,
+# not a classical bit, survived the seam traffic. Reported for logical and bare.
 
 import argparse
 import itertools
 import math
 import random
 
-from pyqrack import QrackAceBackend
+from pyqrack import QrackAceBackend, QrackSimulator
 
 ROWS, COLS = 5, 6
 
@@ -96,7 +115,21 @@ for _e in itertools.product((0, 1), repeat=5):
         _TABLE[_s] = _e
 
 
+class _Exact:
+    # QrackSimulator with the QrackAceBackend method names used here (--exact).
+    def __init__(self, o):
+        self.s = QrackSimulator(ROWS * COLS, is_gpu=bool(o.gpu))
+
+    def __getattr__(self, k):
+        return getattr(self.s, k)
+
+    def cx(self, c, t):
+        self.s.mcx([c], t)
+
+
 def new_backend(o):
+    if getattr(o, "exact", False):
+        return _Exact(o)
     return QrackAceBackend(
         ROWS * COLS,
         long_range_columns=2,
@@ -115,18 +148,24 @@ _CMAP = {}
 def allowed_pairs(o, qubits):
     key = (o.crossbars, o.detect, o.authority, tuple(qubits))
     if key not in _CMAP:
-        cm = set(new_backend(o).get_logical_coupling_map())
+        cm = set(QrackAceBackend(ROWS * COLS, long_range_columns=2, long_range_rows=4, is_torus=True, is_gpu=False,
+                                 use_crossbars=bool(o.crossbars), is_error_detection=bool(o.detect),
+                                 is_boundary_repetition_code=bool(o.authority)).get_logical_coupling_map())
         _CMAP[key] = [(a, b) for a in qubits for b in qubits if (a, b) in cm]
     return _CMAP[key]
 
 
-def traffic(b, pairs, depth, data, fr, touch_target=None):
+def traffic(b, pairs, depth, data, fr, touch_target=None, zs=None):
     done = touches = 0
     while (done < depth) if touch_target is None else (touches < touch_target):
         c, t = random.choice(pairs)
         if c in data and (t in data or fr[t][0]):
             continue
+        if zs is not None and c in data and t in zs:
+            continue  # would move a data qubit out of the witness parity
         b.cx(c, t)
+        if zs is not None and t in zs:
+            zs ^= {c}
         if S_MID in (c, t):
             touches += 1
         fr[c][0] ^= fr[t][0]
@@ -178,7 +217,7 @@ def prob_correct(b, fr):
             b.u(q, math.pi / 2, 0.0 if tx > 0 else math.pi, 0.0)  # |0> -> target
 
 
-def run_shot(o, rounds, encoded, match=None):
+def run_shot(o, rounds, encoded, match=None, witness=False):
     b = new_backend(o)
     data = DATA if encoded else [S_MID]
     spect = SPECT[o.anc]
@@ -211,10 +250,11 @@ def run_shot(o, rounds, encoded, match=None):
         b.h(q)
         fr[q] = [0, v]
     pairs = allowed_pairs(o, data + spect)
+    zs = set(data) if o.init == "bell" else None
 
     touches = []
     for r in range(rounds):
-        touches.append(traffic(b, pairs, o.depth, data, fr, None if match is None else match[r]))
+        touches.append(traffic(b, pairs, o.depth, data, fr, None if match is None else match[r], zs))
         if not encoded:
             continue
         if o.correct in ("syndrome", "both", "none"):
@@ -238,6 +278,14 @@ def run_shot(o, rounds, encoded, match=None):
                         b.z(DATA[k])
         if o.correct in ("prob", "both"):
             prob_correct(b, fr)
+
+    if witness:
+        # X_REF times the Z-basis parity of the (tracked) data support.
+        b.h(REF)
+        par = int(b.m(REF))
+        for q in sorted(zs):
+            par ^= int(b.m(q))
+        return 1 - 2 * par, touches
 
     order = list(data)
     random.shuffle(order)
@@ -271,12 +319,15 @@ def main():
     ap.add_argument("--authority", type=int, default=1)
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--exact", action="store_true", help="run on QrackSimulator (validates frames: error 0, W 2)")
     o = ap.parse_args()
     if o.seed is not None:
         random.seed(o.seed)
 
     print("config:", vars(o))
-    print(f"{'R':>3} {'bare':>15} {'logical':>15} {'eps/rd bare':>12} {'eps/rd log':>11}  verdict")
+    bell = o.init == "bell"
+    print(f"{'R':>3} {'bare':>15} {'logical':>15} {'eps/rd bare':>12} {'eps/rd log':>11}  verdict"
+          + (f"   {'C_Z bare':>13} {'C_Z log':>13}   {'W bare':>13} {'W log':>13}  coherence" if bell else ""))
     n = o.shots
     for R in [int(x) for x in o.scan.split(",")]:
         lerr = berr = 0
@@ -290,10 +341,27 @@ def main():
         sb = math.sqrt(pb * (1 - pb) / n)
         sig = 2 * math.sqrt(sl**2 + sb**2) + 1e-12
         v = "GAIN" if pb - pl > sig else ("LOSS" if pl - pb > sig else "n.s.")
-        print(
+        line = (
             f"{R:>3} {pb:.4f}+/-{sb:.4f} {pl:.4f}+/-{sl:.4f} "
             f"{eps_per_round(pb, R):>12.4f} {eps_per_round(pl, R):>11.4f}  {v}"
         )
+        if bell:
+            zl = zb = 0
+            for _ in range(n):
+                val, touches = run_shot(o, R, True, witness=True)
+                zl += val
+                vb, _ = run_shot(o, R, False, match=touches, witness=True)
+                zb += vb
+            czl, czb = zl / n, zb / n
+            szl = math.sqrt(max(1e-12, 1 - czl**2) / n)
+            szb = math.sqrt(max(1e-12, 1 - czb**2) / n)
+            wl, wb = 1 - 2 * pl + czl, 1 - 2 * pb + czb
+            swl, swb = math.hypot(2 * sl, szl), math.hypot(2 * sb, szb)
+            cert = "logical ENTANGLED (W > 1)" if wl - 1 > 2 * swl else ("logical W <= 1" if 1 - wl > 2 * swl else "logical W ~ 1")
+            cert += "; bare ENTANGLED" if wb - 1 > 2 * swb else ("; bare W <= 1" if 1 - wb > 2 * swb else "; bare W ~ 1")
+            line += (f"   {czb:+.3f}+/-{szb:.3f} {czl:+.3f}+/-{szl:.3f}   "
+                     f"{wb:+.3f}+/-{swb:.3f} {wl:+.3f}+/-{swl:.3f}  {cert}")
+        print(line, flush=True)
 
 
 if __name__ == "__main__":
