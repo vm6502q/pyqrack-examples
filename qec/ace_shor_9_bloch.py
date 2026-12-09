@@ -35,6 +35,7 @@ LAYOUTS = {
 }
 STATES = {
     "halfway z/x": (math.pi / 4, 0), "halfway -z/x": (3 * math.pi / 4, 0),
+    "conjugate x/z": (-math.pi / 4, 0), "conjugate -x/z": (-3 * math.pi / 4, 0),
 }
 
 
