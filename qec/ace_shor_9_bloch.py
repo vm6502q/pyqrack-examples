@@ -8,14 +8,12 @@
 #   <Z_L> decoded (X-basis readout, majority of block signs)
 #   <X_L> decoded (Z-basis readout, parity of block majorities)
 #   <Y_L> raw     (one representative, Y.X.X on block 0 times Z on the other two block leaders)
+# to encode a logical +z or -z eigenstate in 3 different choices of basis,
 # and the state fidelity F = (1 + r_ace . r_exact) / 2, where r_exact is the same estimator run on an
 # exact QrackSimulator (so all sign conventions calibrate themselves).
 #
 # Benchmark: the average fidelity over the six axis states (= the Bloch-sphere average for a
-# Pauli-type channel). ANY entanglement-breaking (measure-and-prepare) channel has average fidelity
-# <= 2/3. A code straddling a patch boundary on ACE can only beat 2/3 if logical coherence really
-# crosses the boundary; ~2/3 means "one basis perfect, the other dephased", which is the classical
-# bound -- rotating the input or the code only redistributes fidelity around the sphere.
+# Pauli-type channel).
 #
 # Layouts:
 #   straddle : 3x3; 2 patches of 4 and 5
