@@ -105,8 +105,8 @@ def main():
             axis_f.append(f)
             print(f"   {label:14s} {f:.3f}")
         avg = sum(axis_f) / len(axis_f)
-        verdict = "beats" if avg > 2 / 3 + 0.03 else "does not beat"
-        print(f"   average fidelity over the {len(axis_f)} axis states: {avg:.3f}  ({verdict} the entanglement-breaking bound 2/3)\n")
+        verdict = "beats" if avg > math.sin(math.pi/4) + 0.03 else "does not beat"
+        print(f"   average fidelity over the {len(axis_f)} axis states: {avg:.3f}  ({verdict} the entanglement-breaking bound sin(π/4))\n")
     return 0
 
 
