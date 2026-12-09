@@ -1,5 +1,7 @@
 # Nearest-neighbor RCS: Automatic circuit elision, with index-shifted-consensus
-# across QrackAceBackend instances.
+# across QrackAceBackend instances: one instance per DISTINCT torus translation
+# of the qubit layout (distinct under the noise model / seam geometry, for the
+# circuit's own couplers), with shots split equally over them.
 #
 # By Dan Strano and (Anthropic) Claude.
 
@@ -197,6 +199,55 @@ def unshift_sample(sample, orig_to_shifted):
     return result
 
 
+def noise_signature(sim, shift_map, logical_pairs):
+    """What the noise model (and the seam geometry behind it) can see of one
+    index mapping, for this circuit: for every logical qubit, the replica
+    count of the physical qubit it lands on (1 = bulk, 3 = edge seam,
+    5 = corner seam, with crossbars), and for every ORDERED logical pair the
+    circuit couples, the coupler geometry of its physical image: both replica
+    counts, the number of simulators the two share, and whether the pair is in
+    ACE's coupling map. QrackAceBackend's measured noise model is a function
+    of exactly these (gate type and seam role/kind per coupler), so two
+    mappings with equal signatures are equivalent under it. Simulator ids
+    themselves are not part of the signature (relabelling simulators changes
+    nothing).
+    """
+    cm = set(map(tuple, sim.get_logical_coupling_map()))
+
+    def sims_of(q):
+        return {r[0] for r in sim._unpack(q)}
+
+    qubit_part = tuple(len(sim._unpack(shift_map[i])) for i in range(len(shift_map)))
+    pair_part = []
+    for a, b in logical_pairs:
+        pa, pb = shift_map[a], shift_map[b]
+        sa, sb = sims_of(pa), sims_of(pb)
+        pair_part.append((len(sa), len(sb), len(sa & sb), (pa, pb) in cm))
+
+    return (qubit_part, tuple(pair_part))
+
+
+def distinct_mappings(sim, row_len, col_len, width, logical_pairs):
+    """Every torus translation (row_shift, col_shift), deduplicated by
+    noise_signature: one representative per distinct class, in order of
+    first appearance (so the identity mapping comes first). Returns a list of
+    (row_shift, col_shift, shift_map, class_size).
+    """
+    reps = {}
+    order = []
+    for col_shift in range(col_len):
+        for row_shift in range(row_len):
+            shift_map = build_shift_map(row_shift, col_shift, row_len, col_len, width)
+            sig = noise_signature(sim, shift_map, logical_pairs)
+            if sig in reps:
+                reps[sig][3] += 1
+            else:
+                reps[sig] = [row_shift, col_shift, shift_map, 1]
+                order.append(sig)
+
+    return [tuple(reps[sig]) for sig in order]
+
+
 # ---------------------------------------------------------------------------
 # Statistics
 # ---------------------------------------------------------------------------
@@ -232,16 +283,21 @@ def bench_qrack(width, depth, lrc=4, lrr=4, swap_mode="auto"):
 
     lcv_range    = range(width)
     all_bits     = list(lcv_range)
-    n_inst       = 3
     n_pow        = 1 << width
     u_u          = 1.0 / n_pow
     shots        = 1 << min(13, width + 2)
-    shots_per    = shots // n_inst
-    shots        = shots_per * n_inst
-
-    row_len, col_len = factor_width(width)
 
     sim = QrackAceBackend(width, long_range_columns=lrc, long_range_rows=lrr, is_torus=True)
+    # Use the BACKEND's grid, not one re-derived here: both the circuit's
+    # nearest-neighbour couplers and the consensus index shifts below are
+    # defined on it, so they line up with ACE's own qubit layout and seams.
+    # (factor_width() is kept only to report a mismatch, if any.) ACE
+    # flattens as index = r * row_length + c with c < row_length, which is
+    # this script's index = col * row_len + row, names swapped.
+    row_len, col_len = sim.get_row_length(), sim.get_column_length()
+    if (row_len, col_len) != factor_width(width):
+        print(f"note: using QrackAceBackend's {row_len}x{col_len} grid "
+              f"(factor_width() would give {factor_width(width)[0]}x{factor_width(width)[1]})")
 
     ratio = bulk_to_boundary_ratio(sim)
     if swap_mode == "auto":
@@ -259,14 +315,6 @@ def bench_qrack(width, depth, lrc=4, lrr=4, swap_mode="auto"):
             swap_cnot, pswap_cnot, mswap_cnot, nswap_cnot,
             iswap_cnot, iiswap_cnot, cx, cy, cz, acx, acy, acz,
         )
-
-    # Per-instance cumulative index shift: instance k uses shift (k, k),
-    # per the requested "shifting by one row and one column, iteratively
-    # compounded for each subsequent instance." Precompute each instance's
-    # full index-remapping once, up front.
-    shift_maps = [
-        build_shift_map(inst, inst, row_len, col_len, width) for inst in range(n_inst)
-    ]
 
     # -----------------------------------------------------------------------
     # Build the circuit ONCE, in terms of the ORIGINAL (unshifted) qubit
@@ -325,6 +373,22 @@ def bench_qrack(width, depth, lrc=4, lrr=4, swap_mode="auto"):
         qc_logical.extend(cl)
 
     # -----------------------------------------------------------------------
+    # Distinct mappings: every torus translation of the index layout,
+    # deduplicated by what the noise model can distinguish for THIS circuit's
+    # couplers (see noise_signature). Shots are split equally over the
+    # distinct classes, one instance per class, total shot budget unchanged.
+    # -----------------------------------------------------------------------
+    logical_pairs = sorted({(g[1], g[2]) for g in qc_logical if g[0] is not u})
+    mappings = distinct_mappings(sim, row_len, col_len, width, logical_pairs)
+    n_inst = len(mappings)
+    shots_per = max(1, shots // n_inst)
+    shots = shots_per * n_inst
+    print(f"distinct mappings: {n_inst} of {row_len * col_len} translations "
+          f"(shots per mapping: {shots_per}; total: {shots})")
+    for row_shift, col_shift, _, class_size in mappings:
+        print(f"  shift (row {row_shift}, col {col_shift}) represents {class_size} equivalent translation(s)")
+
+    # -----------------------------------------------------------------------
     # Ideal ground truth -- run directly against the ORIGINAL, unshifted
     # indices, exactly as ideal_probs' bit positions are meant to mean.
     # -----------------------------------------------------------------------
@@ -350,8 +414,7 @@ def bench_qrack(width, depth, lrc=4, lrr=4, swap_mode="auto"):
     # to ideal_probs.
     # -----------------------------------------------------------------------
     ace_counts = []
-    for inst in range(n_inst):
-        shift_map = shift_maps[inst]
+    for _, _, shift_map, _ in mappings:
 
         # Remap every gate's qubit indices through this instance's shift,
         # preserving gate type, angle, and relative circuit order exactly.
@@ -387,6 +450,8 @@ def bench_qrack(width, depth, lrc=4, lrr=4, swap_mode="auto"):
         "bulk_to_boundary":   ratio,
         "swap_mode":          swap_mode,
         "resolved_swap_mode": resolved_swap_mode,
+        "distinct_mappings":  n_inst,
+        "shots_per_mapping":  shots_per,
         "xeb_ace":            xeb_ace,
         "hog_ace":            hog_ace,
     }
