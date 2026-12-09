@@ -36,6 +36,8 @@ LAYOUTS = {
 STATES = {
     "halfway z/x": (math.pi / 4, 0), "halfway -z/x": (3 * math.pi / 4, 0),
     "conjugate x/z": (math.pi / 4 + math.pi / 2, 0), "conjugate -x/z": (3 * math.pi / 4 + math.pi / 2, math.pi),
+    "conjugate x/z": (math.pi / 4 + math.pi / 2, 0), "conjugate -x/z": (3 * math.pi / 4 + math.pi / 2, math.pi),
+    "3rd orth. x/z": (math.pi / 4 + math.pi / 2, math.pi / 2), "3rd orth. -x/z": (3 * math.pi / 4 + math.pi / 2, -math.pi / 2),
 }
 
 
@@ -97,14 +99,14 @@ def main():
         ace = lambda m, kw=kw: mod.QrackAceBackend(m, **kw)
         exact = lambda m: QrackSimulator(m)
         print(f"{name}: {n} qubits {kw}, blocks {blocks}, {shots} shots per Pauli")
-        print(f"   {'input':14s} {'<X_L>':>7s} {'<Y_L>':>7s} {'<Z_L>':>7s}   F")
+        print(f"   {'input':14s} F")
         axis_f = []
         for label, (th, ph) in STATES.items():
             r = bloch(ace, n, blocks, th, ph, shots)
             r0 = bloch(exact, n, blocks, th, ph, min(shots, 512))
             f = (1 + sum(x * y for x, y in zip(r, r0))) / 2
             axis_f.append(f)
-            print(f"   {label:14s} {r[0]:+7.3f} {r[1]:+7.3f} {r[2]:+7.3f}   {f:.3f}")
+            print(f"   {label:14s} {f:.3f}")
         avg = sum(axis_f) / len(axis_f)
         verdict = "beats" if avg > 2 / 3 + 0.03 else "does not beat"
         print(f"   average fidelity over the {len(axis_f)} axis states: {avg:.3f}  ({verdict} the entanglement-breaking bound 2/3)\n")
