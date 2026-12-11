@@ -15,6 +15,13 @@
 # Benchmark: the average fidelity over the six axis states (= the Bloch-sphere average for a
 # Pauli-type channel).
 #
+# For a purely classical channel, Z-basis information could be retained while X-basis and Y-basis
+# coherence should be lost. This would imply perfect fidelity on a single axis, 50/50 random agreement
+# on the two others, and an entanglement-breaking bound of 2/3. If a Z-basis eigenstate were instead
+# rotated by a quarter turn on each axis, Born rule implies sin(π/4) overlap on all 3 axes, and this
+# becomes the bound to beat with QEC codes to demonstrate coherence gain. (Choice of basis definition
+# for X/Y/Z axes is arbitrary up to requirement of orthogonality and "right-hand rule" convention.)
+#
 # Layouts:
 #   straddle : 3x3; 2 patches of 4 and 5
 #
