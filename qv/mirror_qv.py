@@ -20,9 +20,9 @@ def bench_qrack(n, sdrp=0):
     for d in range(n):
         # Single-qubit gates
         for i in lcv_range:
-            th, ph, lm = (random.uniform(-math.pi, math.pi) for _ in range(3))
+            ph, lm = (random.uniform(-math.pi, math.pi) for _ in range(2))
             # Keep it Haar-random towards the poles:
-            th = math.asin(th / math.pi)
+            th = math.acos(random.uniform(-1, 1))
             circ.u(th, ph, lm, i)
 
         # 2-qubit couplers
