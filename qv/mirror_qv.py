@@ -10,42 +10,6 @@ from pyqrack import QrackSimulator
 
 from qiskit import QuantumCircuit
 
-import threading, pynvml
-
-
-# See https://discuss.pytorch.org/t/measuring-peak-memory-usage-tracemalloc-for-pytorch/34067/6
-# for GPU memory usage monitoring
-def gpu_mem_used(id):
-    handle = pynvml.nvmlDeviceGetHandleByIndex(id)
-    info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-    return info.used
-
-
-def peak_monitor_start():
-    global peak_monitoring
-    peak_monitoring = True
-
-    # this thread samples RAM usage as long as the current epoch of the fit loop is running
-    peak_monitor_thread = threading.Thread(target=peak_monitor_func)
-    peak_monitor_thread.daemon = True
-    peak_monitor_thread.start()
-
-
-def peak_monitor_stop():
-    global peak_monitoring
-    peak_monitoring = False
-
-
-def peak_monitor_func():
-    global nvml_peak, peak_monitoring
-    nvml_peak = 0
-
-    while True:
-        nvml_peak = max(gpu_mem_used(0), nvml_peak)
-        if not peak_monitoring:
-            break
-        time.sleep(0.1)  # 0.1sec
-
 
 def bench_qrack(n, sdrp=0):
     global nvml_peak, peak_monitoring
@@ -72,11 +36,6 @@ def bench_qrack(n, sdrp=0):
             t = unused_bits.pop()
             circ.cx(c, t)
 
-    traced_memory_start = tracemalloc.get_traced_memory()
-    peak_monitoring = False
-    nvml_peak = 0
-    pynvml.nvmlInit()
-    peak_monitor_start()
     start = time.perf_counter()
 
     sim = QrackSimulator(n)
@@ -93,17 +52,11 @@ def bench_qrack(n, sdrp=0):
     del sim
 
     interval = time.perf_counter() - start
-    traced_memory_end = tracemalloc.get_traced_memory()
-    nvml_after = gpu_mem_used(0)
-    peak_monitor_stop()
-    tracemalloc.stop()
 
     return (
         interval,
         fidelity_est,
         fidelity_exp,
-        (traced_memory_end[1] - traced_memory_start[0]) / 1024,
-        (nvml_peak - nvml_after) / (1024 * 1024),
     )
 
 
@@ -121,8 +74,6 @@ def main():
     interval = results[0]
     fidelity_est = results[1]
     fidelity_exp = results[2]
-    memory_cpu = results[3]
-    memory_gpu = results[4]
 
     print(
         {
@@ -131,8 +82,6 @@ def main():
             "seconds": interval,
             "fidelity_est": fidelity_est,
             "fidelity_exp": fidelity_exp,
-            "peak_cpu_mb": memory_cpu,
-            "peak_gpu_mb": memory_gpu,
         }
     )
 
