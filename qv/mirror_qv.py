@@ -4,7 +4,6 @@ import math
 import random
 import sys
 import time
-import tracemalloc
 
 from pyqrack import QrackSimulator
 
@@ -12,8 +11,6 @@ from qiskit import QuantumCircuit
 
 
 def bench_qrack(n, sdrp=0):
-    global nvml_peak, peak_monitoring
-
     lcv_range = range(n)
     all_bits = list(lcv_range)
     x_op = [0, 1, 1, 0]
