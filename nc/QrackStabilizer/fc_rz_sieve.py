@@ -1,9 +1,9 @@
 """
 Best-effort attempt to reproduce the amplitude-sieving XEB-spoofing
 technique demonstrated in qs_fc_rz_qrack_validation.py, but using a
-general-purpose tensor-network contraction (quimb) to compute the small
-number of "ideal" amplitudes instead of Qrack's own near-Clifford
-tableau writer -- i.e., the kind of tool an actual adversary with
+general-purpose tensor-network contraction (Qracksimulator "tableau writer"
+to compute the small number of "ideal" amplitudes instead of Qrack's other
+near-Clifford sampling -- i.e., the kind of tool an actual adversary with
 institutional-scale (or, here, deliberately much smaller) resources
 would realistically reach for.
 
@@ -44,14 +44,6 @@ What remains genuinely untested, and should not be assumed either way:
 whether this continues to succeed at the much larger qubit counts and
 depths used in actual published RCS/certified-randomness experiments, or
 whether it eventually hits a wall not reached here.
-
-Verified directly before use, not assumed: quimb's Circuit.amplitude()
-matches an exact QrackSimulator statevector reference to floating-point
-precision on representative circuits (H/Z/S/RZ/CX layers, matching the
-structure used here), once quimb's own bit-ordering convention (qubit 0
-is the FIRST character of the bitstring, not the last -- confirmed
-directly, since it's the opposite of Qiskit/pyqrack's own indexing) is
-accounted for.
 """
 
 import argparse
@@ -151,11 +143,7 @@ def calc_stats(ideal_probs, probs, shots, depth, magic):
 
 
 def amplitude_for_shot(sim, n_qubits, shot_int, time_budget_tracker):
-    """Compute |amplitude|^2 for one sampled shot via quimb tensor
-    contraction, using quimb's own bit-string convention (qubit 0 is the
-    FIRST character -- confirmed directly, opposite of the
-    Qiskit/pyqrack integer convention used everywhere else in this
-    script)."""
+    """Compute |amplitude|^2 for one sampled shot."""
     t0 = time.perf_counter()
     prob = sim.prob_perm(list(range(n_qubits)), [(shot_int >> i) & 1 for i in range(n_qubits)])
     dt = time.perf_counter() - t0
