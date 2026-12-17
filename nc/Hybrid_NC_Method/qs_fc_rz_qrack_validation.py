@@ -120,33 +120,41 @@ def route_heavy_light(prob_dict, u_u):
 def calc_stats(ideal_probs, probs, shots, depth, magic):
     # For QV, we compare probabilities of (ideal) "heavy outputs."
     # If the probability is above 2/3, the protocol certifies/passes the qubit width.
-    n_pow = len(ideal_probs)
+    #
+    # Vectorized with numpy: the per-outcome Python loop over all 2^n
+    # outcomes (and statistics.median, which sorts a Python list) dominated
+    # the run time at larger n. The result is the same as the loop's, up to
+    # floating-point summation order.
+    ideal = np.asarray(ideal_probs, dtype=np.float64)
+    n_pow = ideal.size
     n = int(round(math.log2(n_pow)))
-    threshold = statistics.median(ideal_probs)
-    u_u = 1 / n_pow
-    numer = 0
-    denom = 0
-    sum_hog_counts = 0
-    experiment = [0] * n_pow
+    threshold = np.median(ideal)
+    u_u = 1.0 / n_pow
     probs_heavy, probs_light = probs
-    n_light = n_pow / ((n_pow - len(probs_light)) + sum((1.0 - v) for v in probs_light.values()))
-    for i in range(n_pow):
-        exp = 0.5 * probs_heavy.get(i, 0)  +  0.5 * n_light * u_u * (1.0 - probs_light.get(i, 0))
-        ideal = ideal_probs[i]
-        count = exp * shots
 
-        experiment[i] = count
+    light_vals = np.fromiter(probs_light.values(), dtype=np.float64, count=len(probs_light))
+    n_light = n_pow / ((n_pow - light_vals.size) + (1.0 - light_vals).sum())
 
-        # XEB / EPLG
-        denom += (ideal - u_u) ** 2
-        numer += (ideal - u_u) * (exp - u_u)
+    # exp[i] = 0.5 * heavy[i] + 0.5 * n_light * u_u * (1 - light[i]),
+    # built dense, with only the sampled outcomes touched individually.
+    base = 0.5 * n_light * u_u
+    exp = np.full(n_pow, base, dtype=np.float64)
+    if probs_light:
+        light_idx = np.fromiter(probs_light.keys(), dtype=np.int64, count=len(probs_light))
+        exp[light_idx] -= base * light_vals
+    if probs_heavy:
+        heavy_idx = np.fromiter(probs_heavy.keys(), dtype=np.int64, count=len(probs_heavy))
+        heavy_vals = np.fromiter(probs_heavy.values(), dtype=np.float64, count=len(probs_heavy))
+        exp[heavy_idx] += 0.5 * heavy_vals
 
-        # QV / HOG
-        if ideal > threshold:
-            sum_hog_counts += count
-
-    hog_prob = sum_hog_counts / shots
+    # XEB / EPLG
+    ideal_c = ideal - u_u
+    denom = np.dot(ideal_c, ideal_c)
+    numer = np.dot(ideal_c, exp - u_u)
     xeb = numer / denom
+
+    # QV / HOG (count = exp * shots, then divided by shots: the shots cancel)
+    hog_prob = exp[ideal > threshold].sum()
 
     return {
         "qubits": n,
