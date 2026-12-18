@@ -15,7 +15,7 @@ from qiskit import QuantumCircuit
 from qiskit.compiler import transpile
 
 from pyqrack import QrackSimulator
-from pyqrackising import get_tfim_hamming_distribution
+from pyqrackising import generate_fermi_hubbard_samples
 
 
 def factor_width(width, is_transpose=False):
@@ -132,7 +132,7 @@ def main():
     if len(sys.argv) > 1:
         n_qubits = int(sys.argv[1])
 
-    if os.environ['QRACK_MAX_PAGING_QB'] and (int(os.environ['QRACK_MAX_PAGING_QB']) < n_qubits):
+    if ('QRACK_MAX_PAGING_QB' in os.environ) and os.environ['QRACK_MAX_PAGING_QB'] and (int(os.environ['QRACK_MAX_PAGING_QB']) < n_qubits):
         alpha = 0.0
         beta = 0.0
     else:
@@ -161,7 +161,10 @@ def main():
     dt_h = dt / t2
 
     print(f"Qubits: {n_qubits}")
-    print(f"Subsystem size: {os.environ['QRACK_MAX_PAGING_QB']}")
+    if ('QRACK_MAX_PAGING_QB' in os.environ):
+        print(f"Subsystem size: {os.environ['QRACK_MAX_PAGING_QB']}")
+    else:
+        print(f"Subsystem size: [default]")
     print(f"alpha: {alpha}")
     print(f"beta: {beta}")
     print(f"t2: {t2}")
@@ -204,11 +207,7 @@ def main():
         experiment_counts = dict(Counter(experiment.measure_shots(qubits, shots)))
 
         # The magnetization components are weighted by (n+1) symmetric "bias" terms over possible Hamming weights.
-        bias_z = get_tfim_hamming_distribution(J=J, h=h, z=z, theta=theta, t=t, n_qubits=n_qubits)
-        bias_x = get_tfim_hamming_distribution(J=-h, h=-J, z=z, theta=theta+np.pi/2, t=t, n_qubits=n_qubits)
-        bias_y = get_tfim_hamming_distribution(J=J, h=h, z=z, theta=theta+np.pi/2, t=t, n_qubits=n_qubits)
-        bias = [(z + x + y) / 3 for z, x, y in zip(bias_z, bias_x, bias_y)]
-
+        samples = dict(Counter(generate_fermi_hubbard_samples(J=J, h=h, z=z, theta=theta, t=t, n_qubits=n_qubits, shots=shots)))
         magnetization, sqr_magnetization = 0, 0
         for key, value in experiment_counts.items():
             m = 0
@@ -221,11 +220,19 @@ def main():
         magnetization /= shots
         sqr_magnetization /= shots
         
-        b_magnetization, b_sqr_magnetization = 0.0, 0.0
-        for hamming_weight, value in enumerate(bias):
-            m = 1.0 - 2 * hamming_weight / n_qubits
-            b_magnetization += value * m
-            b_sqr_magnetization += value * m * m
+        # The magnetization components are weighted by (n+1) symmetric "bias" terms over possible Hamming weights.
+        samples = dict(Counter(generate_fermi_hubbard_samples(J=J, h=h, z=z, theta=theta, t=t, n_qubits=n_qubits, shots=shots)))
+        b_magnetization, b_sqr_magnetization = 0, 0
+        for key, value in experiment_counts.items():
+            m = 0
+            for _ in range(n_qubits):
+                m += -1 if (key & 1) else 1
+                key >>= 1
+            m /= n_qubits
+            b_magnetization += m * value
+            b_sqr_magnetization += m * m * value
+        b_magnetization /= shots
+        b_sqr_magnetization /= shots
 
         magnetization = (1.0 - beta) * (alpha * magnetization + (1.0 - alpha) * b_magnetization) + beta * bias_magnetization
         sqr_magnetization = (1.0 - beta) * (alpha * sqr_magnetization +  (1.0 - alpha) * b_sqr_magnetization) + beta * bias_sqr_magnetization
