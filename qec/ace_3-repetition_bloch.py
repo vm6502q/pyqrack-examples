@@ -22,9 +22,6 @@
 # becomes the bound to beat with QEC codes to demonstrate coherence gain. (Choice of basis definition
 # for X/Y/Z axes is arbitrary up to requirement of orthogonality and "right-hand rule" convention.)
 #
-# Layouts:
-#   straddle : 3x3; 2 patches of 4 and 5
-#
 # Usage: python3 ace_shor_9_bloch.py [shots] [module]
 # module: optional Python module to import QrackBridge from (default: pyqrack)
 
