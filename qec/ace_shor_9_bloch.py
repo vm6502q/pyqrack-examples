@@ -38,7 +38,7 @@ from pyqrack import QrackSimulator
 LAYOUTS = {
     "4-patch straddle": (9, dict(long_range_rows=1, long_range_columns=1), [[0, 1, 2], [3, 4, 5], [6, 7, 8]]),
     "Horizontal 2-patch straddle": (9, dict(long_range_rows=3, long_range_columns=1), [[0, 1, 2], [3, 4, 5], [6, 7, 8]]),
-    "Vertical 2-patch straddle": (9, dict(long_range_rows=3, long_range_columns=1), [[0, 1, 2], [3, 4, 5], [6, 7, 8]]),
+    "Vertical 2-patch straddle": (9, dict(long_range_rows=1, long_range_columns=3), [[0, 1, 2], [3, 4, 5], [6, 7, 8]]),
 }
 STATES = {
     "+z": (math.pi / 4, 0), "-z": (math.pi / 4 + math.pi, 0),
