@@ -39,9 +39,9 @@ LAYOUTS = {
     "seam": (9, dict(long_range_rows=3, long_range_columns=1, is_torus=False), [3, 4, 5]),
 }
 STATES = {
-    "+z": (-1, math.pi / 4, 0), "-z": (1, math.pi / 4 + math.pi, 0),
-    "+x": (-1, math.pi / 4 + math.pi / 2, 0), "-x": (1, math.pi / 4 + math.pi / 2, math.pi),
-    "+y": (-1, math.pi / 4 + math.pi / 2, math.pi / 2), "-y": (1, math.pi / 4 + math.pi / 2, -math.pi / 2),
+    "+z": (math.pi / 4, 0), "-z": (math.pi / 4 + math.pi, 0),
+    "+x": (math.pi / 2, 0), "-x": (math.pi / 4 + math.pi / 2, math.pi),
+    "+y": (math.pi / 4 - math.pi / 2, math.pi / 2), "-y": (math.pi / 4 + math.pi / 2, -math.pi / 2),
 }
 
 def cx(sim, a, b):
@@ -57,7 +57,7 @@ def encode(sim, code, th, ph):
         sim.h(q)
 
 
-def expectation(make, n, code, val, th, ph, which, shots):
+def expectation(make, n, code, th, ph, which, shots):
     sim = make(n)
     encode(sim, code, th, ph)
     if which == "Z":
@@ -73,12 +73,12 @@ def expectation(make, n, code, val, th, ph, which, shots):
             sim.h(q)
     total = 0
     for k, v in Counter(sim.measure_shots(code, shots)).items():
-        total += v * val * (2 * k.bit_count() / len(code) - 1)
+        total += v * (2 * k.bit_count() / len(code) - 1)
     return total / shots
 
 
-def bloch(make, n, code, val, th, ph, shots):
-    return [expectation(make, n, code, val, th, ph, w, shots) for w in "XYZ"]
+def bloch(make, n, code, th, ph, shots):
+    return [expectation(make, n, code, th, ph, w, shots) for w in "XYZ"]
 
 
 def main():
@@ -90,9 +90,9 @@ def main():
         print(f"{name}: {n} qubits {kw}, code {code}, {shots} shots per Pauli")
         print(f"   {'input':14s} {'<X_L>':>7s} {'<Y_L>':>7s} {'<Z_L>':>7s}   F")
         axis_f = []
-        for label, (val, th, ph) in STATES.items():
-            r = bloch(ace, n, code, val, th, ph, shots)
-            r0 = bloch(exact, n, code, val, th, ph, min(shots, 512))
+        for label, (th, ph) in STATES.items():
+            r = bloch(ace, n, code, th, ph, shots)
+            r0 = bloch(exact, n, code, th, ph, min(shots, 512))
             f = (1 + sum(x * y for x, y in zip(r, r0))) / 2
             axis_f.append(f)
             print(f"   {label:14s} {r[0]:+7.3f} {r[1]:+7.3f} {r[2]:+7.3f}   {f:.3f}")
