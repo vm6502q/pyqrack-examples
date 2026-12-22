@@ -33,7 +33,7 @@ from collections import Counter
 from pyqrack import QrackSimulator
 
 LAYOUTS = {
-    "seam parallel": (9, dict(long_range_rows=1, long_range_columns=3, is_torus=False), True, [3, 4, 5]),
+    "seam parallel": (9, dict(long_range_rows=1, long_range_columns=3, is_torus=False), False, [3, 4, 5]),
     "seam perp. (middle)": (9, dict(long_range_rows=3, long_range_columns=1, is_torus=False), False, [3, 4, 5]),
     "seam perp. (across)": (9, dict(long_range_rows=3, long_range_columns=1, is_torus=False), True, [3, 4, 5]),
 }
@@ -50,12 +50,12 @@ def cx(sim, a, b):
 def encode(sim, o, code, th, ph):
     a, b, c = code
     if o:
-        sim.u(b, th, ph, 0)
-        cx(sim, b, a)
-        cx(sim, b, c)
-    else:
         sim.u(a, th, ph, 0)
         cx(sim, a, b)
+        cx(sim, b, c)
+    else:
+        sim.u(b, th, ph, 0)
+        cx(sim, b, a)
         cx(sim, b, c)
     for q in code:
         sim.h(q)
