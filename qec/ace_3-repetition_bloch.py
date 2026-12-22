@@ -36,30 +36,37 @@ from collections import Counter
 from pyqrack import QrackSimulator
 
 LAYOUTS = {
-    "seam": (9, dict(long_range_rows=3, long_range_columns=1, is_torus=False), [3, 4, 5]),
+    "seam parallel": (9, dict(long_range_rows=1, long_range_columns=3, is_torus=False), True, [3, 4, 5]),
+    "seam perp. (middle)": (9, dict(long_range_rows=3, long_range_columns=1, is_torus=False), False, [3, 4, 5]),
+    "seam perp. (across)": (9, dict(long_range_rows=3, long_range_columns=1, is_torus=False), True, [3, 4, 5]),
 }
 STATES = {
-    "+z": (math.pi / 4, 0), "-z": (math.pi / 4 + math.pi, 0),
-    "+x": (math.pi / 2, 0), "-x": (math.pi / 4 + math.pi / 2, math.pi),
-    "+y": (math.pi / 4 - math.pi / 2, math.pi / 2), "-y": (math.pi / 4 + math.pi / 2, -math.pi / 2),
+    "+z": (-math.pi / 4, 0), "-z": (math.pi / 4 + math.pi, 0),
+    "+x": (-math.pi / 4 + math.pi / 2, 0), "-x": (math.pi / 4 + math.pi / 2, math.pi),
+    "+y": (-math.pi / 4 + math.pi / 2, math.pi / 2), "-y": (math.pi / 4 + math.pi / 2, -math.pi / 2),
 }
 
 def cx(sim, a, b):
     sim.mcx([a], b)
 
 
-def encode(sim, code, th, ph):
+def encode(sim, o, code, th, ph):
     a, b, c = code
-    sim.u(a, th, ph, 0)
-    cx(sim, a, b)
-    cx(sim, b, c)
+    if o:
+        sim.u(b, th, ph, 0)
+        cx(sim, b, a)
+        cx(sim, b, c)
+    else:
+        sim.u(a, th, ph, 0)
+        cx(sim, a, b)
+        cx(sim, b, c)
     for q in code:
         sim.h(q)
 
 
-def expectation(make, n, code, th, ph, which, shots):
+def expectation(make, n, o, code, th, ph, which, shots):
     sim = make(n)
-    encode(sim, code, th, ph)
+    encode(sim, o, code, th, ph)
     if which == "Z":
         rot = {q: "X" for q in code}
     elif which == "X":
@@ -77,22 +84,22 @@ def expectation(make, n, code, th, ph, which, shots):
     return total / shots
 
 
-def bloch(make, n, code, th, ph, shots):
-    return [expectation(make, n, code, th, ph, w, shots) for w in "XYZ"]
+def bloch(make, n, o, code, th, ph, shots):
+    return [expectation(make, n, o, code, th, ph, w, shots) for w in "XYZ"]
 
 
 def main():
     shots = int(sys.argv[1]) if len(sys.argv) > 1 else 2048
     mod = importlib.import_module(sys.argv[2] if len(sys.argv) > 2 else "pyqrack")
-    for name, (n, kw, code) in LAYOUTS.items():
+    for name, (n, kw, o, code) in LAYOUTS.items():
         ace = lambda m, kw=kw: mod.QrackAceBackend(m, **kw)
         exact = lambda m: QrackSimulator(m)
         print(f"{name}: {n} qubits {kw}, code {code}, {shots} shots per Pauli")
         print(f"   {'input':14s} {'<X_L>':>7s} {'<Y_L>':>7s} {'<Z_L>':>7s}   F")
         axis_f = []
         for label, (th, ph) in STATES.items():
-            r = bloch(ace, n, code, th, ph, shots)
-            r0 = bloch(exact, n, code, th, ph, min(shots, 512))
+            r = bloch(ace, n, o, code, th, ph, shots)
+            r0 = bloch(exact, n, o, code, th, ph, min(shots, 512))
             f = (1 + sum(x * y for x, y in zip(r, r0))) / 2
             axis_f.append(f)
             print(f"   {label:14s} {r[0]:+7.3f} {r[1]:+7.3f} {r[2]:+7.3f}   {f:.3f}")
