@@ -69,7 +69,9 @@ def expectation(make, n, code, th, ph, which):
     encode(sim, code, th, ph)
     for q in code:
         # Flush all buffers
+        encode(sim, code, math.pi / 4, math.pi / 4)
         _ = sim.prob(q)
+        decode(sim, code, math.pi / 4, math.pi / 4)
     decode(sim, code, th, ph)
 
     return 2 * sim.prob(code[0]) - 1
