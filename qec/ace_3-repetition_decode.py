@@ -76,11 +76,13 @@ def decode(sim, code, th, ph):
 def expectation(make, n, code, th, ph, which):
     sim = make(n)
     encode(sim, code, th, ph)
+
+    # Flush all buffers
     for q in code:
-        # Flush all buffers
-        encode(sim, code, math.pi / 4, math.pi / 4)
+        sim.u(q, math.pi / 4, math.pi / 4, 0)
         _ = sim.prob(q)
-        iencode(sim, code, math.pi / 4, math.pi / 4)
+        sim.u(q, -math.pi / 4, 0, -math.pi / 4)
+
     decode(sim, code, th, ph)
 
     return 2 * sim.prob(code[0]) - 1
