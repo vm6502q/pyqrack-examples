@@ -33,9 +33,9 @@ from collections import Counter
 from pyqrack import QrackSimulator, Pauli
 
 LAYOUTS = {
-    "seam parallel": (9, dict(long_range_rows=1, long_range_columns=3, is_torus=False), [3, 4, 5]),
-    "seam perp. (middle)": (9, dict(long_range_rows=3, long_range_columns=1, is_torus=False), [3, 4, 5]),
-    "seam perp. (across)": (9, dict(long_range_rows=3, long_range_columns=1, is_torus=False), [3, 4, 5]),
+    "seam parallel": (9, dict(long_range_rows=1, long_range_columns=3, is_torus=False), False, [3, 4, 5]),
+    "seam perp. (middle)": (9, dict(long_range_rows=3, long_range_columns=1, is_torus=False), False, [3, 4, 5]),
+    "seam perp. (across)": (9, dict(long_range_rows=3, long_range_columns=1, is_torus=False), True, [3, 4, 5]),
 }
 STATES = {
     "+z": (0, 0), "-z": (math.pi, 0),
@@ -47,11 +47,15 @@ def cx(sim, a, b):
     sim.mcx([a], b)
 
 
-def encode(sim, code, th, ph):
+def encode(sim, o, code, th, ph):
     a, b, c = code
-    sim.u(b, th, ph, 0)
+    if o:
+        sim.u(c, th, ph, 0)
+        cx(sim, c, b)
+    else:
+        sim.u(b, th, ph, 0)
+        cx(sim, b, c)
     cx(sim, b, a)
-    cx(sim, b, c)
     for q in code:
         sim.h(q)
 
@@ -64,9 +68,9 @@ def decode(sim, code, th, ph):
     cx(sim, a, b)
 
 
-def expectation(make, n, code, th, ph, which):
+def expectation(make, n, o, code, th, ph, which):
     sim = make(n)
-    encode(sim, code, th, ph)
+    encode(sim, o, code, th, ph)
 
     # Flush all buffers
     if hasattr(sim, "sim"):
@@ -80,24 +84,24 @@ def expectation(make, n, code, th, ph, which):
     return 2 * sim.prob(code[0]) - 1
 
 
-def bloch(make, n, code, th, ph):
-    return [expectation(make, n, code, th, ph, w) for w in "XYZ"]
+def bloch(make, n, o, code, th, ph):
+    return [expectation(make, n, o, code, th, ph, w) for w in "XYZ"]
 
 
 def main():
     mod = importlib.import_module(sys.argv[1] if len(sys.argv) > 1 else "pyqrack")
-    for name, (n, kw, code) in LAYOUTS.items():
+    for name, (n, kw, o, code) in LAYOUTS.items():
         ace = lambda m, kw=kw: mod.QrackAceBackend(m, **kw)
         exact = lambda m: QrackSimulator(m)
         # Print OpenCL banner
-        _ = bloch(exact, n, code, 0, 0)
+        _ = bloch(exact, n, o, code, 0, 0)
         print(f"{name}: {n} qubits {kw}, code {code}")
         print("IDEAL:")
         print(f"   {'input':14s} {'<X_L>':>7s} {'<Y_L>':>7s} {'<Z_L>':>7s}   F")
         axis_f = []
         for label, (th, ph) in STATES.items():
-            r = bloch(exact, n, code, th, ph)
-            r0 = bloch(exact, n, code, th, ph)
+            r = bloch(exact, n, o, code, th, ph)
+            r0 = bloch(exact, n, o, code, th, ph)
             f = 1 - sum((x - y) ** 2 for x, y in zip(r, r0))
             axis_f.append(f)
             print(f"   {label:14s} {r[0]:+7.3f} {r[1]:+7.3f} {r[2]:+7.3f}   {f:.3f}")
@@ -105,8 +109,8 @@ def main():
         print(f"   {'input':14s} {'<X_L>':>7s} {'<Y_L>':>7s} {'<Z_L>':>7s}   F")
         axis_f = []
         for label, (th, ph) in STATES.items():
-            r = bloch(ace, n, code, th, ph)
-            r0 = bloch(exact, n, code, th, ph)
+            r = bloch(ace, n, o, code, th, ph)
+            r0 = bloch(exact, n, o, code, th, ph)
             f = 1 - sum((x - y) ** 2 for x, y in zip(r, r0))
             axis_f.append(f)
             print(f"   {label:14s} {r[0]:+7.3f} {r[1]:+7.3f} {r[2]:+7.3f}   {f:.3f}")
