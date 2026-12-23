@@ -30,7 +30,7 @@ import math
 import sys
 from collections import Counter
 
-from pyqrack import QrackSimulator
+from pyqrack import QrackSimulator, Pauli
 
 LAYOUTS = {
     "seam parallel": (9, dict(long_range_rows=1, long_range_columns=3, is_torus=False), False, [3, 4, 5]),
@@ -38,9 +38,9 @@ LAYOUTS = {
     "seam perp. (across)": (9, dict(long_range_rows=3, long_range_columns=1, is_torus=False), True, [3, 4, 5]),
 }
 STATES = {
-    "+z": (-math.pi / 4, 0), "-z": (math.pi / 4 + math.pi, 0),
-    "+x": (-math.pi / 4 + math.pi / 2, 0), "-x": (math.pi / 4 + math.pi / 2, math.pi),
-    "+y": (-math.pi / 4 + math.pi / 2, math.pi / 2), "-y": (math.pi / 4 + math.pi / 2, -math.pi / 2),
+    "+z": (0, 0), "-z": (math.pi, 0),
+    "+x": (math.pi / 2, 0), "-x": (math.pi / 2, math.pi),
+    "+y": (math.pi / 2, math.pi / 2), "-y": (math.pi / 2, -math.pi / 2),
 }
 
 def cx(sim, a, b):
@@ -52,11 +52,10 @@ def encode(sim, o, code, th, ph):
     if o:
         sim.u(a, th, ph, 0)
         cx(sim, a, b)
-        cx(sim, b, c)
     else:
         sim.u(b, th, ph, 0)
         cx(sim, b, a)
-        cx(sim, b, c)
+    cx(sim, b, c)
     for q in code:
         sim.h(q)
 
@@ -76,8 +75,17 @@ def expectation(make, n, o, code, th, ph, which, shots):
         if basis in "XY":
             sim.h(q)
     total = 0
+    if shots <= 0:
+        p = sim.prob_all(code)
+        for k, v in enumerate(p):
+            total += v * (2 * k.bit_count() / len(code) - 1)
+
+        return total
+    
+    total = 0
     for k, v in Counter(sim.measure_shots(code, shots)).items():
         total += v * (2 * k.bit_count() / len(code) - 1)
+
     return total / shots
 
 
@@ -91,18 +99,27 @@ def main():
     for name, (n, kw, o, code) in LAYOUTS.items():
         ace = lambda m, kw=kw: mod.QrackAceBackend(m, **kw)
         exact = lambda m: QrackSimulator(m)
+        # Print OpenCL banner
+        _ = bloch(exact, n, o, code, 0, 0, 0)
         print(f"{name}: {n} qubits {kw}, code {code}, {shots} shots per Pauli")
+        print("IDEAL:")
+        print(f"   {'input':14s} {'<X_L>':>7s} {'<Y_L>':>7s} {'<Z_L>':>7s}   F")
+        axis_f = []
+        for label, (th, ph) in STATES.items():
+            r = bloch(exact, n, o, code, th, ph, 0)
+            r0 = bloch(exact, n, o, code, th, ph, 0)
+            f = (1 + sum(x * y for x, y in zip(r, r0))) / 2
+            axis_f.append(f)
+            print(f"   {label:14s} {r[0]:+7.3f} {r[1]:+7.3f} {r[2]:+7.3f}   {f:.3f}")
+        print("APPROXIMATE (ACE):")
         print(f"   {'input':14s} {'<X_L>':>7s} {'<Y_L>':>7s} {'<Z_L>':>7s}   F")
         axis_f = []
         for label, (th, ph) in STATES.items():
             r = bloch(ace, n, o, code, th, ph, shots)
-            r0 = bloch(exact, n, o, code, th, ph, min(shots, 512))
+            r0 = bloch(exact, n, o, code, th, ph, 0)
             f = (1 + sum(x * y for x, y in zip(r, r0))) / 2
             axis_f.append(f)
             print(f"   {label:14s} {r[0]:+7.3f} {r[1]:+7.3f} {r[2]:+7.3f}   {f:.3f}")
-        avg = sum(axis_f) / len(axis_f)
-        verdict = "beats" if avg > (3 / 4 + 0.03) else "does not beat"
-        print(f"   average fidelity over the {len(axis_f)} axis states: {avg:.3f}  ({verdict} the entanglement-breaking bound 3/4)\n")
     return 0
 
 
