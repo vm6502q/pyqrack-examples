@@ -41,9 +41,9 @@ LAYOUTS = {
     "Vertical 2-patch straddle": (9, dict(long_range_rows=1, long_range_columns=3, is_torus=False), [[0, 1, 2], [3, 4, 5], [6, 7, 8]]),
 }
 STATES = {
-    "+z": (math.pi / 4, 0), "-z": (math.pi / 4 + math.pi, 0),
-    "+x": (math.pi / 4 + math.pi / 2, 0), "-x": (math.pi / 4 + math.pi / 2, math.pi),
-    "+y": (math.pi / 4 + math.pi / 2, math.pi / 2), "-y": (math.pi / 4 + math.pi / 2, -math.pi / 2),
+    "+z": (-math.pi / 4, 0), "-z": (math.pi / 4 + math.pi, 0),
+    "+x": (-math.pi / 4 + math.pi / 2, 0), "-x": (math.pi / 4 + math.pi / 2, math.pi),
+    "+y": (-math.pi / 4 + math.pi / 2, math.pi / 2), "-y": (math.pi / 4 + math.pi / 2, -math.pi / 2),
 }
 
 def cx(sim, a, b):
@@ -54,7 +54,7 @@ def encode(sim, blocks, th, ph):
     a, b, c = (blk[0] for blk in blocks)
     sim.u(a, th, ph, 0)
     cx(sim, a, b)
-    cx(sim, a, c)
+    cx(sim, b, c)
     for q in (a, b, c):
         sim.h(q)
     for blk in blocks:
