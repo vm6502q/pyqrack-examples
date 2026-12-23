@@ -108,7 +108,7 @@ def main():
         for label, (th, ph) in STATES.items():
             r = bloch(exact, n, o, code, th, ph)
             r0 = bloch(exact, n, o, code, th, ph)
-            f = 1 - sum((x - y) ** 2 for x, y in zip(r, r0))
+            f = (1 + sum(x * y for x, y in zip(r, r0))) / 2
             axis_f.append(f)
             print(f"   {label:14s} {r[0]:+7.3f} {r[1]:+7.3f} {r[2]:+7.3f}   {f:.3f}")
         print("APPROXIMATE (ACE):")
@@ -117,7 +117,7 @@ def main():
         for label, (th, ph) in STATES.items():
             r = bloch(ace, n, o, code, th, ph)
             r0 = bloch(exact, n, o, code, th, ph)
-            f = 1 - sum((x - y) ** 2 for x, y in zip(r, r0))
+            f = (1 + sum(x * y for x, y in zip(r, r0))) / 2
             axis_f.append(f)
             print(f"   {label:14s} {r[0]:+7.3f} {r[1]:+7.3f} {r[2]:+7.3f}   {f:.3f}")
     return 0
