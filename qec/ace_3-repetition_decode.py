@@ -56,15 +56,6 @@ def encode(sim, code, th, ph):
         sim.h(q)
 
 
-def iencode(sim, code, th, ph):
-    a, b, c = code
-    for q in code:
-        sim.h(q)
-    cx(sim, b, c)
-    cx(sim, b, a)
-    sim.u(b, -th, 0, -ph)
-
-
 def decode(sim, code, th, ph):
     a, b, c = code
     for q in code:
@@ -78,10 +69,11 @@ def expectation(make, n, code, th, ph, which):
     encode(sim, code, th, ph)
 
     # Flush all buffers
-    for q in code:
-        sim.u(q, math.pi / 4, math.pi / 4, 0)
-        _ = sim.prob(q)
-        sim.u(q, -math.pi / 4, 0, -math.pi / 4)
+    if hasattr(sim, "sim"):
+        for s in sim.sim:
+            s.are_factorized(list(range(1, s.num_qubits())), [0], True)
+    else:
+        sim.are_factorized(list(range(1, sim.num_qubits())), [0], True)
 
     decode(sim, code, th, ph)
 
