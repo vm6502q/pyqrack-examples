@@ -18,11 +18,11 @@
 # For a purely classical channel, Z-basis information could be retained while X-basis and Y-basis
 # coherence should be lost. This would imply perfect fidelity on a single axis, 50/50 random agreement
 # on the two others, and an entanglement-breaking bound of 2/3. If a Z-basis eigenstate were instead
-# rotated by a quarter turn on each axis, Born rule implies sin(π/4) overlap on all 3 axes, and this
-# becomes the bound to beat with QEC codes to demonstrate coherence gain. (Choice of basis definition
-# for X/Y/Z axes is arbitrary up to requirement of orthogonality and "right-hand rule" convention.)
+# rotated by a quarter turn on each axis, Born rule implies sin(π/4) overlap on all 3 axes, implying 3/4
+# fidelity, and this becomes the bound to beat with QEC codes to demonstrate coherence gain. (Choice of
+# basis definition for X/Y/Z axes is arbitrary up to requirements of orthogonality and "right-hand rule.")
 #
-# Usage: python3 ace_shor_9_bloch.py [shots] [module]
+# Usage: python3 ace_3-repetition_bloch.py [shots] [module]
 # module: optional Python module to import QrackBridge from (default: pyqrack)
 
 import importlib
@@ -86,7 +86,7 @@ def bloch(make, n, o, code, th, ph, shots):
 
 
 def main():
-    shots = int(sys.argv[1]) if len(sys.argv) > 1 else 2048
+    shots = int(sys.argv[1]) if len(sys.argv) > 1 else 4096
     mod = importlib.import_module(sys.argv[2] if len(sys.argv) > 2 else "pyqrack")
     for name, (n, kw, o, code) in LAYOUTS.items():
         ace = lambda m, kw=kw: mod.QrackAceBackend(m, **kw)
@@ -101,8 +101,8 @@ def main():
             axis_f.append(f)
             print(f"   {label:14s} {r[0]:+7.3f} {r[1]:+7.3f} {r[2]:+7.3f}   {f:.3f}")
         avg = sum(axis_f) / len(axis_f)
-        verdict = "beats" if avg > math.sin(math.pi/4) + 0.03 else "does not beat"
-        print(f"   average fidelity over the {len(axis_f)} axis states: {avg:.3f}  ({verdict} the entanglement-breaking bound sin(π/4))\n")
+        verdict = "beats" if avg > (3 / 4 + 0.03) else "does not beat"
+        print(f"   average fidelity over the {len(axis_f)} axis states: {avg:.3f}  ({verdict} the entanglement-breaking bound 3/4)\n")
     return 0
 
 

@@ -98,7 +98,7 @@ def bloch(make, n, blocks, th, ph, shots):
 
 
 def main():
-    shots = int(sys.argv[1]) if len(sys.argv) > 1 else 2048
+    shots = int(sys.argv[1]) if len(sys.argv) > 1 else 4192
     mod = importlib.import_module(sys.argv[2] if len(sys.argv) > 2 else "pyqrack")
     for name, (n, kw, blocks) in LAYOUTS.items():
         ace = lambda m, kw=kw: mod.QrackAceBackend(m, **kw)
@@ -113,8 +113,8 @@ def main():
             axis_f.append(f)
             print(f"   {label:14s} {r[0]:+7.3f} {r[1]:+7.3f} {r[2]:+7.3f}   {f:.3f}")
         avg = sum(axis_f) / len(axis_f)
-        verdict = "beats" if avg > math.sin(math.pi/4) + 0.03 else "does not beat"
-        print(f"   average fidelity over the {len(axis_f)} axis states: {avg:.3f}  ({verdict} the entanglement-breaking bound sin(π/4))\n")
+        verdict = "beats" if avg > (3 / 4 + 0.03) else "does not beat"
+        print(f"   average fidelity over the {len(axis_f)} axis states: {avg:.3f}  ({verdict} the entanglement-breaking bound 3/4)\n")
     return 0
 
 
