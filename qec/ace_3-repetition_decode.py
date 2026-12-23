@@ -81,7 +81,13 @@ def expectation(make, n, o, code, th, ph, which):
 
     decode(sim, code, th, ph)
 
-    return 2 * sim.prob(code[0]) - 1
+    q = code[0]
+    if which == "Y":
+        sim.adjs(q)
+    if which in "XY":
+        sim.h(q)
+
+    return 2 * sim.prob(q) - 1
 
 
 def bloch(make, n, o, code, th, ph):
