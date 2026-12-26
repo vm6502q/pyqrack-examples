@@ -84,29 +84,6 @@ def run_circuit(sim, circ):
 
 
 # ---------------------------------------------------------------------------
-# Statistics
-# ---------------------------------------------------------------------------
-
-def calc_stats(ideal_probs, counts, shots):
-    ideal = np.asarray(ideal_probs, dtype=np.float64)
-    threshold = np.median(ideal)
-    u_u = ideal.mean()
-    ideal_centered = ideal - u_u
-    denom = np.dot(ideal_centered, ideal_centered)
-
-    # Only sampled bitstrings have nonzero empirical probability, so work on
-    # those indices alone instead of a dense 2^n array of counts.
-    keys = np.fromiter(counts.keys(), dtype=np.int64, count=len(counts))
-    patch = np.fromiter(counts.values(), dtype=np.float64, count=len(counts)) / shots
-
-    # numer = sum_b ic[b] * (patch[b] - u_u); split so the patch term is sparse.
-    numer = np.dot(ideal_centered[keys], patch) - u_u * ideal_centered.sum()
-    hog_prob = patch[ideal[keys] > threshold].sum()
-
-    return numer / denom, hog_prob
-
-
-# ---------------------------------------------------------------------------
 # Benchmark
 # ---------------------------------------------------------------------------
 
@@ -127,17 +104,6 @@ def bench_qrack(width, depth, max_bonds=1, patches=2):
         # coupler loop below would emit no two-qubit gates at all.
         raise ValueError(f"Width {width} is prime: the nearest-neighbor grid has no couplers. Use a composite width.")
 
-    # QrackBridge patches are contiguous index blocks (the last width % patches get one extra qubit).
-    # Qubit index is col * row_len + row, so a boundary that isn't a multiple of row_len splits a
-    # column, and the in-column (row-direction) couplers there all cross the cut.
-    base, rem = divmod(width, patches)
-    bounds, start = [], 0
-    for p in range(patches - 1):
-        start += base + (1 if p >= patches - rem else 0)
-        bounds.append(start)
-    split = [b for b in bounds if b % row_len]
-    if split:
-        print(f"Warning: patch boundaries {split} split a column of {row_len} qubits ({col_len} columns, {patches} patches).")
 
     # -----------------------------------------------------------------------
     # Build circuit in Qiskit
