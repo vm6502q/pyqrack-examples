@@ -555,7 +555,7 @@ def main():
     if len(args) < 2:
         raise RuntimeError(
             "Usage: python3 nn_bridge_orthogonal_proxy.py [width] [depth] "
-            "[patches=2] [max_bonds=6] [proxy_patches=2] [--full] [--born] [--defer-bits=4] [--seed=N]"
+            "[patches=2] [max_bonds=6] [proxy_patches=2] [--full] [--born] [--defer-bits=0] [--seed=N]"
         )
     width = int(args[0])
     depth = int(args[1])
