@@ -99,6 +99,7 @@ def main():
     p.add_argument("--ideal-max", type=int, default=28)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--no-map", action="store_true", help="contiguous patches, and couplers exactly as given")
+    p.add_argument("--code", default=None, help="four or steane")
     o = p.parse_args()
 
     fields = {"max_bonds": o.max_bonds, "patch_qubits": o.patch_qubits, "n_qubits": o.width, "auto_map": not o.no_map}
