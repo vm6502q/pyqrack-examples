@@ -94,7 +94,7 @@ def main():
     p.add_argument("--width", type=int, default=16, help="circuit qubits (a multiple of 4)")
     p.add_argument("--depths", default="4,8,12")
     p.add_argument("--max-bonds", type=int, default=4)
-    p.add_argument("--code", default="four", help="four or steane")
+    p.add_argument("--code", default="four", help="four, steane or shor")
     p.add_argument("--wrap", type=int, default=0, help="1: torus, 0: open chain")
     p.add_argument("--trials", type=int, default=5)
     p.add_argument("--samples", type=int, default=200, help="Paulis per fidelity estimate")
