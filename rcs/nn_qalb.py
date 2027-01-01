@@ -116,7 +116,7 @@ def calc_stats(ideal_probs, counts, shots):
 # Benchmark
 # ---------------------------------------------------------------------------
 
-def bench_qrack(width, depth, lrc=4, lrr=4, max_bonds=4, ace_qb=28):
+def bench_qrack(width, depth, lrc=4, lrr=4, max_bonds=4, ace_qb=28, devs=[]):
     lcv_range = range(width)
     all_bits  = list(lcv_range)
     n_pow     = 1 << width
@@ -188,6 +188,9 @@ def bench_qrack(width, depth, lrc=4, lrr=4, max_bonds=4, ace_qb=28):
     print(f"circuit_seconds: {t_circ_end - t_circ:.4f}")
 
     sim = QrackAceLiveBackend(width, long_range_columns=lrc, long_range_rows=lrr, max_bonds=max_bonds)
+    if len(devs) > 0:
+        for i, s in enumerate(sim.sim):
+            s.set_device(devs[i % len(devs)])
     run_circuit(sim, qc)
     ace_counts = dict(Counter(sim.measure_shots(all_bits, shots)))
     
@@ -238,7 +241,11 @@ def main():
     ace_qb = int(sys.argv[6]) if len(sys.argv) > 6 else 28
     if width > ace_qb:
         print(f"Width ({width}) > ACE qb ({ace_qb}): Circuit will automatically 'greedily' patch.")
-    result = bench_qrack(width, depth, lrc, lrr, max_bonds, ace_qb)
+    devs = []
+    if len(sys.argv) > 6:
+        for i in range(6, len(sys.argv)):
+            devs.append(int(sys.argv[6]))
+    result = bench_qrack(width, depth, lrc, lrr, max_bonds, ace_qb, devs)
     for k, v in result.items():
         print(f"  {k}: {v}")
     return 0

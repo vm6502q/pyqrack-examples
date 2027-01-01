@@ -102,17 +102,13 @@ def run_circuit(sim, circ):
     for g in circ:
         g[0](sim, *g[1:])
 
-def bench_qrack(width, depth, lrc=4, lrr=4, max_bonds=4, boundary_dev=-1):
+def bench_qrack(width, depth, lrc=4, lrr=4, max_bonds=4, devs=[]):
     lcv_range = range(width)
 
     # This is a "nearest-neighbor" coupler random circuit.
     gateSequence = [0, 3, 2, 1, 2, 1, 0, 3]
 
     row_len, col_len = factor_width(width)
-
-    sim = QrackAceLiveBackend(width, long_range_columns=lrc, long_range_rows=lrr, max_bonds=max_bonds)
-    if boundary_dev > -1:
-        sim.sim[sim._boundary_sim_id].set_device(boundary_dev)
 
     two_bit_gates = (
         swap, pswap, mswap, nswap,
@@ -173,6 +169,9 @@ def bench_qrack(width, depth, lrc=4, lrr=4, max_bonds=4, boundary_dev=-1):
     print(f"circuit_seconds: {t_circ_end - t_circ:.4f}")
 
     sim = QrackAceLiveBackend(width, long_range_columns=lrc, long_range_rows=lrr, max_bonds=max_bonds)
+    if len(devs) > 0:
+        for i, s in enumerate(sim.sim):
+            s.set_device(devs[i % len(devs)])
     run_circuit(sim, qc)
 
     # (I might have a problem.)
@@ -196,8 +195,11 @@ def main():
     lrc = int(sys.argv[3]) if len(sys.argv) > 3 else 3
     lrr = int(sys.argv[4]) if len(sys.argv) > 4 else 3
     max_bonds = int(sys.argv[5]) if len(sys.argv) > 5 else 4
-    boundary_dev = int(sys.argv[6]) if len(sys.argv) > 6 else -1
-    bench_qrack(width, depth, lrc, lrr, max_bonds, boundary_dev)
+    devs = []
+    if len(sys.argv) > 6:
+        for i in range(6, len(sys.argv)):
+            devs.append(int(sys.argv[6]))
+    bench_qrack(width, depth, lrc, lrr, max_bonds, devs)
     return 0
 
 if __name__ == "__main__":
