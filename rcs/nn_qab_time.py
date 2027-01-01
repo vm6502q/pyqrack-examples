@@ -90,7 +90,7 @@ def run_circuit(sim, circ):
     for g in circ:
         g[0](sim, *g[1:])
 
-def bench_qrack(width, depth, lrc=4, lrr=4, max_bonds=4, devs=[]):
+def bench_qrack(width, depth, lrc=4, lrr=4, devs=[]):
     lcv_range = range(width)
 
     # This is a "nearest-neighbor" coupler random circuit.
@@ -186,7 +186,7 @@ def main():
     if len(sys.argv) > 5:
         for i in range(5, len(sys.argv)):
             devs.append(int(sys.argv[i]))
-    bench_qrack(width, depth, lrc, lrr, max_bonds, devs)
+    bench_qrack(width, depth, lrc, lrr, devs)
     return 0
 
 if __name__ == "__main__":
