@@ -133,15 +133,19 @@ def bench_qrack(width, depth, lrc=4, lrr=4, max_bonds=4, ace_qb=28):
     # -----------------------------------------------------------------------
     t_circ = time.perf_counter()
     qc = []
-    qcr = []
 
     for _ in range(depth):
         # Single-qubit gates
+        layer = []
         for i in lcv_range:
             ph, lm = (random.uniform(-math.pi, math.pi) for _ in range(2))
             # Keep it Haar-random towards the poles:
             th = math.acos(random.uniform(-1, 1))
-            qc.append((u, i, th, ph, lm))
+            layer.append((u, i, th, ph, lm))
+
+        # Help distribute across patches
+        random.shuffle(layer)
+        qc += layer
 
         # Nearest-neighbor couplers:
         ############################

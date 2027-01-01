@@ -110,7 +110,6 @@ def bench_qrack(width, depth, max_bonds=1, patches=2):
     # -----------------------------------------------------------------------
     t_circ = time.perf_counter()
     qc = []
-    qcr = []
 
     for _ in range(depth):
         # Single-qubit gates

@@ -71,16 +71,6 @@ def acz(sim, q1, q2):
     sim.x(q1)
 
 
-# --- swap-family gates: native (QrackAceLiveBackend.swap(), the _correct()-
-# wrapped fast/sandwiched-shadow implementation) vs. cnot (manual 3-CNOT
-# decomposition, going through the ordinary _cpauli-wrapped cx() path
-# instead) -- two full sets of wrappers, selected between in bench_qrack()
-# based on the swap_mode argument. Each _cnot variant mirrors the actual
-# QrackAceLiveBackend.swap()/iswap()/adjiswap() class-method gate sequences
-# exactly, just using 3 explicit cx() calls in place of a single swap()
-# call, so the two modes differ ONLY in how the swap itself is realized,
-# not in the surrounding cz/s/adjs structure of the compound gates.
-
 def swap(sim, q1, q2):
     sim.swap(q1, q2)
 
@@ -112,9 +102,6 @@ def run_circuit(sim, circ):
     for g in circ:
         g[0](sim, *g[1:])
 
-
-SWAP_RATIO_THRESHOLD = 7.0
-
 def bench_qrack(width, depth, lrc=4, lrr=4, max_bonds=4, boundary_dev=-1):
     lcv_range = range(width)
 
@@ -132,20 +119,27 @@ def bench_qrack(width, depth, lrc=4, lrr=4, max_bonds=4, boundary_dev=-1):
         iswap, iiswap, cx, cy, cz, acx, acy, acz,
     )
 
-    start = time.perf_counter()
+    t_circ = time.perf_counter()
+    qc = []
 
     for _ in range(depth):
         # Single-qubit gates
+        layer = []
         for i in lcv_range:
             ph, lm = (random.uniform(-math.pi, math.pi) for _ in range(2))
             # Keep it Haar-random towards the poles:
             th = math.acos(random.uniform(-1, 1))
-            sim.u(i, th, ph, lm)
+            layer.append((u, i, th, ph, lm))
+
+        # Help distribute across patches
+        random.shuffle(layer)
+        qc += layer
 
         # Nearest-neighbor couplers:
         ############################
         gate = gateSequence.pop(0)
         gateSequence.append(gate)
+        layer = []
         for row in range(1, row_len, 2):
             for col in range(col_len):
                 temp_row = row
@@ -169,7 +163,17 @@ def bench_qrack(width, depth, lrc=4, lrr=4, max_bonds=4, boundary_dev=-1):
                     continue
 
                 g = random.choice(two_bit_gates)
-                g(sim, b1, b2)
+                layer.append((g, b1, b2))
+
+        # If the circuit exceeds "vanilla" ACE limits, we'll patch at random.
+        random.shuffle(layer)
+        qc += layer
+
+    t_circ_end = time.perf_counter()
+    print(f"circuit_seconds: {t_circ_end - t_circ:.4f}")
+
+    sim = QrackAceLiveBackend(width, long_range_columns=lrc, long_range_rows=lrr, max_bonds=max_bonds)
+    run_circuit(sim, qc)
 
     # (I might have a problem.)
     # for i in range(len(sim.sim)):
@@ -178,7 +182,9 @@ def bench_qrack(width, depth, lrc=4, lrr=4, max_bonds=4, boundary_dev=-1):
 
     # Terminal measurement    
     sample = sim.m_all()
-    seconds = time.perf_counter() - start
+    seconds = time.perf_counter() - t_circ_end
+    
+    t_ace = time.perf_counter()
     print(f"{width} qb, {depth} circuit layers, {seconds} seconds. (Fidelity unknown.)")
 
     return seconds, sample
