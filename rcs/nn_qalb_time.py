@@ -198,7 +198,7 @@ def main():
     devs = []
     if len(sys.argv) > 6:
         for i in range(6, len(sys.argv)):
-            devs.append(int(sys.argv[6]))
+            devs.append(int(sys.argv[i]))
     bench_qrack(width, depth, lrc, lrr, max_bonds, devs)
     return 0
 

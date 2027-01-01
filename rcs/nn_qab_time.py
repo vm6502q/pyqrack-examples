@@ -11,6 +11,7 @@ import time
 from pyqrack import QrackAceBackend
 
 
+
 def factor_width(width):
     col_len = math.floor(math.sqrt(width))
     while ((width // col_len) * col_len) != width:
@@ -18,19 +19,6 @@ def factor_width(width):
     row_len = width // col_len
 
     return (row_len, col_len)
-
-
-def bulk_to_boundary_ratio(sim):
-    """Empirically measured bulk-to-boundary ratio for an already-
-    constructed QrackAceBackend, via its own _unpack() (same source of
-    truth used internally, rather than re-deriving the geometry rules by
-    hand). Returns float('inf') if there are zero boundary qubits (a
-    valid, if edge-case, config), rather than raising on the divide.
-    """
-    n = sim.num_qubits()
-    boundary = sum(1 for lq in range(n) if len(sim._unpack(lq)) > 1)
-    bulk = n - boundary
-    return bulk / boundary if boundary else float("inf")
 
 
 # ---------------------------------------------------------------------------
@@ -54,102 +42,55 @@ def cz(sim, q1, q2):
 
 
 def acx(sim, q1, q2):
-    sim.macx([q1], q2)
+    sim.x(q1)
+    sim.mcx([q1], q2)
+    sim.x(q1)
 
 
 def acy(sim, q1, q2):
-    sim.macy([q1], q2)
+    sim.x(q1)
+    sim.mcy([q1], q2)
+    sim.x(q1)
 
 
 def acz(sim, q1, q2):
-    sim.macz([q1], q2)
+    sim.x(q1)
+    sim.mcz([q1], q2)
+    sim.x(q1)
 
 
-# --- swap-family gates: native (QrackAceBackend.swap(), the _correct()-
-# wrapped fast/sandwiched-shadow implementation) vs. cnot (manual 3-CNOT
-# decomposition, going through the ordinary _cpauli-wrapped cx() path
-# instead) -- two full sets of wrappers, selected between in bench_qrack()
-# based on the swap_mode argument. Each _cnot variant mirrors the actual
-# QrackAceBackend.swap()/iswap()/adjiswap() class-method gate sequences
-# exactly, just using 3 explicit cx() calls in place of a single swap()
-# call, so the two modes differ ONLY in how the swap itself is realized,
-# not in the surrounding cz/s/adjs structure of the compound gates.
-
-def swap_native(sim, q1, q2):
+def swap(sim, q1, q2):
     sim.swap(q1, q2)
 
 
-def swap_cnot(sim, q1, q2):
-    if random.getrandbits(1):
-        q1, q2 = q2, q1
-    sim.mcx([q1], q2)
-    sim.mcx([q2], q1)
-    sim.mcx([q1], q2)
-
-
-def iswap_native(sim, q1, q2):
+def iswap(sim, q1, q2):
     sim.iswap(q1, q2)
 
 
-def iswap_cnot(sim, q1, q2):
-    swap_cnot(sim, q1, q2)
-    sim.mcz([q1], q2)
-    sim.s(q1)
-    sim.s(q2)
-
-
-def iiswap_native(sim, q1, q2):
+def iiswap(sim, q1, q2):
     sim.adjiswap(q1, q2)
 
 
-def iiswap_cnot(sim, q1, q2):
-    sim.adjs(q2)
-    sim.adjs(q1)
-    sim.mcz([q1], q2)
-    swap_cnot(sim, q1, q2)
-
-
-def pswap_native(sim, q1, q2):
+def pswap(sim, q1, q2):
     sim.mcz([q1], q2)
     sim.swap(q1, q2)
 
 
-def pswap_cnot(sim, q1, q2):
-    sim.mcz([q1], q2)
-    swap_cnot(sim, q1, q2)
-
-
-def mswap_native(sim, q1, q2):
+def mswap(sim, q1, q2):
     sim.mcz([q1], q2)
     sim.iswap(q1, q2)
 
 
-def mswap_cnot(sim, q1, q2):
-    sim.mcz([q1], q2)
-    iswap_cnot(sim, q1, q2)
-
-
-def nswap_native(sim, q1, q2):
+def nswap(sim, q1, q2):
     sim.mcz([q1], q2)
     sim.adjiswap(q1, q2)
-
-
-def nswap_cnot(sim, q1, q2):
-    sim.mcz([q1], q2)
-    iiswap_cnot(sim, q1, q2)
 
 
 def run_circuit(sim, circ):
     for g in circ:
         g[0](sim, *g[1:])
 
-
-SWAP_RATIO_THRESHOLD = 7.0
-
-def bench_qrack(width, depth, lrc=4, lrr=4, swap_mode="auto", boundary_dev=-1):
-    if swap_mode not in ("auto", "swap", "cnot"):
-        raise ValueError('swap_mode must be one of "auto", "swap", "cnot"')
-
+def bench_qrack(width, depth, lrc=4, lrr=4, max_bonds=4, devs=[]):
     lcv_range = range(width)
 
     # This is a "nearest-neighbor" coupler random circuit.
@@ -157,41 +98,32 @@ def bench_qrack(width, depth, lrc=4, lrr=4, swap_mode="auto", boundary_dev=-1):
 
     row_len, col_len = factor_width(width)
 
-    sim = QrackAceBackend(width, long_range_columns=lrc, long_range_rows=lrr, is_torus=True)
-    if boundary_dev > -1:
-        sim.sim[sim._boundary_sim_id].set_device(boundary_dev)
+    two_bit_gates = (
+        swap, pswap, mswap, nswap,
+        iswap, iiswap, cx, cy, cz, acx, acy, acz,
+    )
 
-    ratio = bulk_to_boundary_ratio(sim)
-    if swap_mode == "auto":
-        resolved_swap_mode = "cnot" if ratio >= SWAP_RATIO_THRESHOLD else "swap"
-    else:
-        resolved_swap_mode = swap_mode
-
-    if resolved_swap_mode == "swap":
-        two_bit_gates = (
-            swap_native, pswap_native, mswap_native, nswap_native,
-            iswap_native, iiswap_native, cx, cy, cz, acx, acy, acz,
-        )
-    else:
-        two_bit_gates = (
-            swap_cnot, pswap_cnot, mswap_cnot, nswap_cnot,
-            iswap_cnot, iiswap_cnot, cx, cy, cz, acx, acy, acz,
-        )
-
-    start = time.perf_counter()
+    t_circ = time.perf_counter()
+    qc = []
 
     for _ in range(depth):
         # Single-qubit gates
+        layer = []
         for i in lcv_range:
             ph, lm = (random.uniform(-math.pi, math.pi) for _ in range(2))
             # Keep it Haar-random towards the poles:
             th = math.acos(random.uniform(-1, 1))
-            sim.u(i, th, ph, lm)
+            layer.append((u, i, th, ph, lm))
+
+        # Help distribute across patches
+        random.shuffle(layer)
+        qc += layer
 
         # Nearest-neighbor couplers:
         ############################
         gate = gateSequence.pop(0)
         gateSequence.append(gate)
+        layer = []
         for row in range(1, row_len, 2):
             for col in range(col_len):
                 temp_row = row
@@ -215,7 +147,20 @@ def bench_qrack(width, depth, lrc=4, lrr=4, swap_mode="auto", boundary_dev=-1):
                     continue
 
                 g = random.choice(two_bit_gates)
-                g(sim, b1, b2)
+                layer.append((g, b1, b2))
+
+        # If the circuit exceeds "vanilla" ACE limits, we'll patch at random.
+        random.shuffle(layer)
+        qc += layer
+
+    t_circ_end = time.perf_counter()
+    print(f"circuit_seconds: {t_circ_end - t_circ:.4f}")
+
+    sim = QrackAceBackend(width, long_range_columns=lrc, long_range_rows=lrr)
+    if len(devs) > 0:
+        for i, s in enumerate(sim.sim):
+            s.set_device(devs[i % len(devs)])
+    run_circuit(sim, qc)
 
     # (I might have a problem.)
     # for i in range(len(sim.sim)):
@@ -224,7 +169,9 @@ def bench_qrack(width, depth, lrc=4, lrr=4, swap_mode="auto", boundary_dev=-1):
 
     # Terminal measurement    
     sample = sim.m_all()
-    seconds = time.perf_counter() - start
+    seconds = time.perf_counter() - t_circ_end
+    
+    t_ace = time.perf_counter()
     print(f"{width} qb, {depth} circuit layers, {seconds} seconds. (Fidelity unknown.)")
 
     return seconds, sample
@@ -235,9 +182,11 @@ def main():
     depth = int(sys.argv[2]) if len(sys.argv) > 2 else 12
     lrc = int(sys.argv[3]) if len(sys.argv) > 3 else 3
     lrr = int(sys.argv[4]) if len(sys.argv) > 4 else 3
-    swap_mode = sys.argv[5] if len(sys.argv) > 5 else "auto"
-    boundary_dev = int(sys.argv[6]) if len(sys.argv) > 6 else -1
-    bench_qrack(width, depth, lrc, lrr, swap_mode, boundary_dev)
+    devs = []
+    if len(sys.argv) > 5:
+        for i in range(5, len(sys.argv)):
+            devs.append(int(sys.argv[i]))
+    bench_qrack(width, depth, lrc, lrr, max_bonds, devs)
     return 0
 
 if __name__ == "__main__":
